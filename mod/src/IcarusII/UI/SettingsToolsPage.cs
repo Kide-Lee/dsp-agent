@@ -31,6 +31,7 @@ namespace IcarusII.UI
             public Text Id;
             public Text Description;
             public Text Access;
+            public Text State;
             public Image AccessPill;
             public Button Toggle;
             public UISwitch Switch;
@@ -55,12 +56,14 @@ namespace IcarusII.UI
         private string _search = string.Empty;
         private string _legend;
         private bool _loaded;
+        private readonly List<Button> _modBulkButtons = new List<Button>();
 
         public SettingsToolsPage(SettingsPageView view)
         {
             _view = view;
             _legend = view.ToolsLegend != null ? view.ToolsLegend.text : string.Empty;
             Wire();
+            CreateModBulkButtons();
             // 目录通常已随 ready 到达；没有就主动拉一次，切页时不再显示空表。
             EnsureLoaded();
         }
@@ -81,6 +84,39 @@ namespace IcarusII.UI
             BindChip(_view.ToolChipScript, "other");
             BindChip(_view.ToolChipThird, ModGroup);
             if (_view.ToolsEnableAll != null) _view.ToolsEnableAll.onClick.AddListener(EnableAll);
+        }
+
+        private void CreateModBulkButtons()
+        {
+            if (_view.ToolsEnableAll == null) return;
+            var enableLabel = _view.ToolsEnableAll.GetComponentInChildren<Text>(true);
+            if (enableLabel != null) enableLabel.text = Strings.Get("settings.tools.mod.bulk.enable");
+            AddModBulkButton("mod-bulk-disable", Strings.Get("settings.tools.mod.bulk.disable"), DisableAllMods);
+            AddModBulkButton("mod-bulk-readonly", Strings.Get("settings.tools.mod.bulk.readonly"),
+                () => SetAllModPermissions(Protocol.PermissionReadonly));
+            AddModBulkButton("mod-bulk-limited", Strings.Get("settings.tools.mod.bulk.limited"),
+                () => SetAllModPermissions(Protocol.PermissionLimited));
+            AddModBulkButton("mod-bulk-takeover", Strings.Get("settings.tools.mod.bulk.takeover"),
+                () => SetAllModPermissions(Protocol.PermissionTakeover));
+        }
+
+        private void AddModBulkButton(string name, string text, Action onClick)
+        {
+            var template = _view.ToolsEnableAll;
+            var node = UnityEngine.Object.Instantiate(template.gameObject, template.transform.parent, false);
+            node.name = name;
+            var button = node.GetComponent<Button>();
+            if (button == null)
+            {
+                UnityEngine.Object.Destroy(node);
+                return;
+            }
+            button.onClick.RemoveAllListeners();
+            button.onClick.AddListener(() => onClick());
+            var label = node.GetComponentInChildren<Text>(true);
+            if (label != null) label.text = text;
+            node.SetActive(false);
+            _modBulkButtons.Add(button);
         }
 
         private void BindChip(Button chip, string group)
@@ -173,13 +209,33 @@ namespace IcarusII.UI
 
         private void EnableAllMods()
         {
+            SetAllModsEnabled(true);
+        }
+
+        private void DisableAllMods()
+        {
+            SetAllModsEnabled(false);
+        }
+
+        private void SetAllModsEnabled(bool enabled)
+        {
             foreach (var info in ModBridge.AllPlugins())
             {
                 var guid = info.Metadata.GUID;
-                if (!string.IsNullOrEmpty(guid)) ModPolicy.SetEnabled(guid, true);
+                if (!string.IsNullOrEmpty(guid)) ModPolicy.SetEnabled(guid, enabled);
             }
             ModManifest.Reset();
             Plugin.Instance?.NotifyExtensionsChanged();
+            Render();
+        }
+
+        private void SetAllModPermissions(string permission)
+        {
+            foreach (var info in ModBridge.AllPlugins())
+            {
+                var guid = info.Metadata.GUID;
+                if (!string.IsNullOrEmpty(guid)) ModPolicy.SetPermission(guid, permission);
+            }
             Render();
         }
 
@@ -403,10 +459,26 @@ namespace IcarusII.UI
             var node = NewRow();
             if (node == null) return;
             var row = BindRow(node);
+            var rowBg = node.GetComponent<Image>();
+            if (rowBg != null)
+            {
+                rowBg.color = mod.Enabled
+                    ? new Color(62f / 255f, 102f / 255f, 128f / 255f, 1f)
+                    : new Color(0.5f, 0.5f, 0.5f, 0.55f);
+                rowBg.raycastTarget = true;
+            }
             if (row.Name != null)
             {
                 row.Name.text = mod.Name;
                 row.Name.color = new Color(1f, 1f, 1f, mod.Enabled ? 0.784f : 0.35f);
+                row.Name.horizontalOverflow = HorizontalWrapMode.Overflow;
+                row.Name.verticalOverflow = VerticalWrapMode.Overflow;
+                var nameLayout = row.Name.GetComponent<LayoutElement>();
+                if (nameLayout != null)
+                {
+                    nameLayout.preferredWidth = 600f;
+                    nameLayout.flexibleWidth = 1f;
+                }
             }
             if (row.Id != null)
             {
@@ -420,6 +492,18 @@ namespace IcarusII.UI
                 row.Description.gameObject.SetActive(true);
                 row.Description.color = new Color(1f, 1f, 1f, mod.Enabled ? 0.55f : 0.3f);
             }
+            var stateWasNull = row.State == null;
+            var toggleIndex = row.Toggle != null ? row.Toggle.transform.GetSiblingIndex() : -1;
+            if (stateWasNull) row.State = CreateModStateText(row, node);
+            if (row.State != null)
+            {
+                row.State.text = mod.Enabled
+                    ? Strings.Get("settings.tools.mod.enabled")
+                    : Strings.Get("settings.tools.mod.disabled");
+                row.State.color = mod.Enabled
+                    ? new Color(0.53f, 0.9f, 0.69f, 1f)
+                    : new Color(1f, 1f, 1f, 0.5f);
+            }
             if (row.Access != null)
             {
                 row.Access.text = TierLabel(mod.Permission);
@@ -432,8 +516,48 @@ namespace IcarusII.UI
             }
             var pillButton = FindComponent<Button>(node.transform, "info/name-row/access-pill");
             if (pillButton != null) pillButton.onClick.AddListener(() => CycleModPermission(mod.Guid));
+            var accessPill = row.AccessPill != null ? row.AccessPill.transform : null;
+            if (accessPill != null)
+            {
+                accessPill.SetParent(node.transform, false);
+                if (stateWasNull && row.State != null && toggleIndex >= 0)
+                    row.State.transform.SetSiblingIndex(toggleIndex);
+                if (row.State != null) accessPill.SetSiblingIndex(row.State.transform.GetSiblingIndex() + 1);
+                else if (toggleIndex >= 0) accessPill.SetSiblingIndex(toggleIndex);
+            }
+            if (row.Toggle != null) row.Toggle.transform.SetAsLastSibling();
             if (row.Switch != null) row.Switch.SetToggleNoEvent(mod.Enabled);
             if (row.Toggle != null) row.Toggle.onClick.AddListener(() => ToggleMod(mod.Guid));
+            var rowButton = node.GetComponent<Button>();
+            if (rowButton == null) rowButton = node.AddComponent<Button>();
+            rowButton.targetGraphic = rowBg;
+            rowButton.transition = Selectable.Transition.None;
+            rowButton.onClick.AddListener(() => ToggleMod(mod.Guid));
+        }
+
+        private static Text CreateModStateText(RowBinding row, GameObject node)
+        {
+            var template = row.Id ?? row.Description ?? row.Name;
+            if (template == null) return null;
+            var go = UnityEngine.Object.Instantiate(template.gameObject, node.transform, false);
+            go.name = "mod-state";
+            var text = go.GetComponent<Text>();
+            if (text == null)
+            {
+                UnityEngine.Object.Destroy(go);
+                return null;
+            }
+            var layout = go.GetComponent<LayoutElement>();
+            if (layout == null) layout = go.AddComponent<LayoutElement>();
+            layout.preferredWidth = 44f;
+            layout.preferredHeight = 18f;
+            layout.flexibleWidth = 0f;
+            layout.flexibleHeight = 0f;
+            text.fontSize = 14;
+            text.alignment = TextAnchor.MiddleRight;
+            text.horizontalOverflow = HorizontalWrapMode.Overflow;
+            text.verticalOverflow = VerticalWrapMode.Overflow;
+            return text;
         }
 
         private GameObject NewRow()
@@ -450,6 +574,7 @@ namespace IcarusII.UI
                 Id = FindText(node.transform, "info/id"),
                 Description = FindText(node.transform, "info/desc"),
                 Access = FindText(node.transform, "info/name-row/access-pill/access"),
+                State = FindText(node.transform, "state"),
                 AccessPill = FindComponent<Image>(node.transform, "info/name-row/access-pill"),
                 Toggle = FindComponent<Button>(node.transform, "toggle"),
                 Switch = FindComponent<UISwitch>(node.transform, "toggle"),
@@ -502,6 +627,11 @@ namespace IcarusII.UI
             TintChip(_view.ToolChipBlueprint, _group == "blueprint");
             TintChip(_view.ToolChipScript, _group == "other");
             TintChip(_view.ToolChipThird, _group == ModGroup);
+            var showModBulk = _group == ModGroup;
+            foreach (var button in _modBulkButtons)
+            {
+                if (button != null) button.gameObject.SetActive(showModBulk);
+            }
         }
 
         private static void TintChip(Button chip, bool on)
