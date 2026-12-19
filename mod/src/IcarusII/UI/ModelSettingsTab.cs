@@ -55,6 +55,8 @@ namespace IcarusII.UI
         private static bool _applyHooked;
         private static UIOptionWindow _applyHookedWindow;
         private static int _index = -1;
+        private static int _dspCoreIndex = -1;
+        private static PropertyInfo _dspCoreTabIndexProperty;
         private static SidecarClient _client;
         private static bool _refreshPending;
 
@@ -195,6 +197,8 @@ namespace IcarusII.UI
             var window = uiRoot != null ? uiRoot.optionWindow : null;
             if (window == null || !window.gameObject.activeInHierarchy) return;
 
+            RepairDspCoreTabIndex();
+
             var catalogPayload = _toolCatalogPayload;
             if (catalogPayload is not null)
             {
@@ -297,6 +301,7 @@ namespace IcarusII.UI
             }
             _installed = false;
             _index = -1;
+            _dspCoreIndex = -1;
 
             // 备份原始数组：注入中途失败必须回滚，
             // 否则会留下"数组多一位但对象是 null"的状态 → 每帧 NRE（踩过）。
@@ -343,7 +348,7 @@ namespace IcarusII.UI
                 // 页签标题看起来就相对滑块偏左一点，实机踩过）。
                 var btn = UnityEngine.Object.Instantiate(srcBtn, srcBtn.transform.parent);
                 madeBtn = btn;
-                btn.name = "tab-model-" + count;
+                var slotIndex = count;
                 var btnRt = btn.GetComponent<RectTransform>();
                 var srcRt = srcBtn.GetComponent<RectTransform>();
                 var step = TabWidth;
@@ -358,10 +363,30 @@ namespace IcarusII.UI
                 }
                 if (btnRt != null && srcRt != null)
                 {
-                    btnRt.anchoredPosition = new Vector2(srcRt.anchoredPosition.x + step, srcRt.anchoredPosition.y);
+                    var candidate = new Vector2(srcRt.anchoredPosition.x + step, srcRt.anchoredPosition.y);
+                    for (var guard = 0; guard < 64 && IsTabSlotOccupied(srcBtn.transform.parent, candidate, step, btn.gameObject); guard++)
+                    {
+                        candidate.x += step;
+                        slotIndex++;
+                    }
+                    btnRt.anchoredPosition = candidate;
+                    btn.name = "tab-model-" + slotIndex;
                     Plugin.Log.LogInfo(
                         $"[模型页] 页签按钮位置：模板 x={srcRt.anchoredPosition.x:0.#},y={srcRt.anchoredPosition.y:0.#}、" +
-                        $"间距 {step:0.#} → 新按钮 x={btnRt.anchoredPosition.x:0.#}（滑块 x={TabWidth * count:0.#}）");
+                        $"间距 {step:0.#} → 新按钮 x={btnRt.anchoredPosition.x:0.#}（槽位 {slotIndex}，滑块 x={TabWidth * slotIndex:0.#}）");
+                    if (slotIndex != count)
+                    {
+                        Plugin.Log.LogInfo(
+                            $"[模型页] 候选位置 x={candidate.x - step * (slotIndex - count):0.#} 已被其他页签占用，" +
+                            $"向右避让到 x={candidate.x:0.#}（索引 {slotIndex}）");
+                    }
+                    var dspCoreTab = srcBtn.transform.parent.Find("dspcore-option-tab");
+                    var dspCoreRt = dspCoreTab != null ? dspCoreTab.GetComponent<RectTransform>() : null;
+                    if (dspCoreRt != null)
+                    {
+                        var dspCoreIndex = count - 1 + Mathf.RoundToInt((dspCoreRt.anchoredPosition.x - srcRt.anchoredPosition.x) / step);
+                        if (dspCoreIndex >= 0 && dspCoreIndex < slotIndex) _dspCoreIndex = dspCoreIndex;
+                    }
                 }
 
                 // 2) 文字：原生 tabTexts[i] 就是 tabButtons[i] 的子物体（铺满按钮、居中），
@@ -408,25 +433,26 @@ namespace IcarusII.UI
                 var tweener = content.GetComponent(tweenerType);
                 content.SetActive(false);
 
-                // 4) 数组各扩一位
-                var next = count + 1;
+                // 4) 数组按实际槽位补齐：跳过的槽位也要有对象，原生 SetTabIndex 才不会越界。
+                var next = slotIndex + 1;
                 Array.Resize(ref window.tabButtons, next);
-                window.tabButtons[count] = btn;
-
                 Array.Resize(ref window.tabTexts, next);
-                window.tabTexts[count] = label;
-
                 var nextTweeners = Array.CreateInstance(tweenerType, next);
                 Array.Copy(tweeners, nextTweeners, tweeners.Length);
-                nextTweeners.SetValue(tweener, count);
+                for (var i = count; i < next; i++)
+                {
+                    window.tabButtons[i] = btn;
+                    window.tabTexts[i] = label;
+                    nextTweeners.SetValue(tweener, i);
+                }
                 tweenerField.SetValue(window, nextTweeners);
 
                 // 4.5) 兜底再写一次文字：克隆来的按钮可能自带一份 Text，
                 // 上面那条路若拿到的是别的 Text，页签就会显示成"杂项"（踩过）。
-                if (window.tabTexts != null && window.tabTexts.Length > count && window.tabTexts[count] != null)
+                if (window.tabTexts != null && window.tabTexts.Length > slotIndex && window.tabTexts[slotIndex] != null)
                 {
-                    window.tabTexts[count].text = Strings.Get("tab.title");
-                    Plugin.Log.LogInfo("[模型页] 页签文字 = " + window.tabTexts[count].text);
+                    window.tabTexts[slotIndex].text = Strings.Get("tab.title");
+                    Plugin.Log.LogInfo("[模型页] 页签文字 = " + window.tabTexts[slotIndex].text);
                 }
                 else
                 {
@@ -437,10 +463,10 @@ namespace IcarusII.UI
                 // `Refresh()` 把文字改回 stringKey 的译文）。设置窗口是 SetActive 开关的，
                 // 每次重新打开都会 OnEnable → 页签标题被改回模板那一页（例如「按键」）。
                 // 我们的页签不参与本地化表，摘掉即可；位置/尺寸在克隆时已经照抄。
-                StripLocalizers(window.tabTexts[count] != null ? window.tabTexts[count].transform : null);
+                StripLocalizers(window.tabTexts[slotIndex] != null ? window.tabTexts[slotIndex].transform : null);
 
                 // 5) 点我们的页签 → 走游戏自己的 SetTabIndex（私有，反射调用）
-                var target = count;
+                var target = slotIndex;
                 btn.onClick += _ => SwitchTo(window, target);
 
                 var revertSlot = BuildPage(content.transform, window, revertTemplate);
@@ -450,13 +476,12 @@ namespace IcarusII.UI
                 // 模型页这一格放的是**隐藏**的占位按钮，不显示也不响应点击。
                 if (window.revertButtons != null)
                 {
-                    if (window.revertButtons.Length == count)
+                    if (window.revertButtons.Length < next)
                         Array.Resize(ref window.revertButtons, next);
-                    if (window.revertButtons.Length > count)
-                        window.revertButtons[count] = revertSlot;
+                    for (var i = count; i < next; i++) window.revertButtons[i] = revertSlot;
                 }
 
-                _index = count;
+                _index = slotIndex;
                 _installed = true;
                 Plugin.Log.LogInfo($"[模型页] 已注入设置页签，索引 {_index}（原有 {count} 个）。");
             }
@@ -477,6 +502,7 @@ namespace IcarusII.UI
 
                 _installed = false;
                 _index = -1;
+                _dspCoreIndex = -1;
                 Plugin.Log.LogWarning("[模型页] 注入失败（已回滚，设置窗口不受影响）：" + ex);
             }
         }
@@ -542,13 +568,68 @@ namespace IcarusII.UI
             return tweeners.GetValue(_index) != null;
         }
 
+        private static bool IsTabSlotOccupied(Transform parent, Vector2 candidate, float step, GameObject self)
+        {
+            if (parent == null) return false;
+            var spacing = Mathf.Abs(step);
+            for (var i = 0; i < parent.childCount; i++)
+            {
+                var child = parent.GetChild(i);
+                if (child == null || child.gameObject == self) continue;
+                var button = child.GetComponent<UIButton>();
+                if (button == null) button = child.GetComponentInChildren<UIButton>(true);
+                if (button == null) continue;
+                var rt = button.transform as RectTransform;
+                if (rt == null) continue;
+                if (Mathf.Abs(rt.anchoredPosition.y - candidate.y) > 12f) continue;
+                if (Mathf.Abs(rt.anchoredPosition.x - candidate.x) < spacing - 0.5f) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// DSPCore 的 OnTabButtonClick postfix 会隐藏自己的页面；直接调用 SetTabIndex 会绕过它。
+        /// 走原生点击处理路径，同时把扩展数组后 DSPCore 重算错的 TabIndex 校正回它的实际槽位。
+        /// </summary>
+        private static void RepairDspCoreTabIndex()
+        {
+            if (_dspCoreIndex < 0) return;
+            try
+            {
+                if (_dspCoreTabIndexProperty == null)
+                {
+                    var dspCoreType = HarmonyLib.AccessTools.TypeByName("DSPCore.OptionPageRuntime");
+                    if (dspCoreType == null) return;
+                    _dspCoreTabIndexProperty = dspCoreType.GetProperty("TabIndex",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                    if (_dspCoreTabIndexProperty == null) return;
+                }
+                var current = _dspCoreTabIndexProperty.GetValue(null);
+                if (current is int currentIndex && currentIndex == _dspCoreIndex) return;
+                _dspCoreTabIndexProperty.SetValue(null, _dspCoreIndex);
+                Plugin.Log.LogInfo(
+                    $"[模型页] 已校正 DSPCore 的自定义页签索引为 {_dspCoreIndex}（数组扩展后重新打开设置时保持滑块对齐）。");
+            }
+            catch (Exception ex)
+            {
+                _dspCoreIndex = -1;
+                _dspCoreTabIndexProperty = null;
+                Plugin.Log.LogWarning("[模型页] 校正 DSPCore 页签索引失败：" + ex.Message);
+            }
+        }
+
         private static void SwitchTo(UIOptionWindow window, int index)
         {
             try
             {
+                // DSPCore 的 OnTabButtonClick postfix 会隐藏自己的页面；直接调用 SetTabIndex 会绕过它。
+                var click = typeof(UIOptionWindow).GetMethod("OnTabButtonClick",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                click?.Invoke(window, new object[] { index });
                 var m = typeof(UIOptionWindow).GetMethod("SetTabIndex",
                     BindingFlags.Instance | BindingFlags.NonPublic);
                 m?.Invoke(window, new object[] { index, true });
+                RepairDspCoreTabIndex();
                 RefreshFromConfig();
             }
             catch (Exception ex)
