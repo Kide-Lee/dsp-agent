@@ -8163,6 +8163,18 @@ namespace IcarusII.UI
         }
 
         /// <summary>
+        /// 脚本提交一段文本，复用输入框的原生提交链路。
+        /// 不操作鼠标或剪贴板，返回是否已经进入 Submitted 事件。
+        /// </summary>
+        public bool SubmitTextFromScript(string text)
+        {
+            if (!IsOpen || _input == null || string.IsNullOrWhiteSpace(text)) return false;
+            _input.text = text;
+            SubmitPendingInput();
+            return true;
+        }
+
+        /// <summary>
         /// A.15：AI 回答中，输入框为空 → 显示「中断」，有内容 → 换回「发送」。
         /// 两个按钮在 prefab 里同位，所以只切 active。
         /// </summary>

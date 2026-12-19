@@ -2702,6 +2702,14 @@ namespace IcarusII
             _chat.SetStatus(Strings.Get("status.thinking"), AccentColor);
         }
 
+        /// <summary>
+        /// 外部脚本直接调用聊天框提交；只走既有 Submitted/调试工具链。
+        /// </summary>
+        public static bool SubmitChatFromScript(string text)
+        {
+            return Instance != null && Instance._chat != null && Instance._chat.SubmitTextFromScript(text);
+        }
+
         /// <summary>A.15：玩家点了「中断」。sidecar 收尾后回 interrupted 终稿。</summary>
         private void OnBreakRequested()
         {
