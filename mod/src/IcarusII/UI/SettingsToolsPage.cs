@@ -33,6 +33,7 @@ namespace IcarusII.UI
             public Text Access;
             public Text State;
             public Image AccessPill;
+            public Image StatePill;
             public Button Toggle;
             public UISwitch Switch;
         }
@@ -98,6 +99,35 @@ namespace IcarusII.UI
                 () => SetAllModPermissions(Protocol.PermissionLimited));
             AddModBulkButton("mod-bulk-takeover", Strings.Get("settings.tools.mod.bulk.takeover"),
                 () => SetAllModPermissions(Protocol.PermissionTakeover));
+            // 批量按钮顺序：权限在前，启用/禁用放后。
+            if (_modBulkButtons.Count == 4)
+            {
+                var first = _view.ToolsEnableAll.transform.GetSiblingIndex();
+                _modBulkButtons[1].transform.SetSiblingIndex(first);
+                _modBulkButtons[2].transform.SetSiblingIndex(first + 1);
+                _modBulkButtons[3].transform.SetSiblingIndex(first + 2);
+            }
+            SetBulkButtonColor(_view.ToolsEnableAll, StateAccentColor(true, 0.5f));
+            foreach (var button in _modBulkButtons)
+            {
+                if (button.name == "mod-bulk-disable")
+                    SetBulkButtonColor(button, StateAccentColor(false, 0.5f));
+                else if (button.name == "mod-bulk-readonly")
+                    SetBulkButtonColor(button, WithAlpha(TierBlockColor(Protocol.PermissionReadonly), 0.5f));
+                else if (button.name == "mod-bulk-limited")
+                    SetBulkButtonColor(button, WithAlpha(TierBlockColor(Protocol.PermissionLimited), 0.5f));
+                else if (button.name == "mod-bulk-takeover")
+                    SetBulkButtonColor(button, WithAlpha(TierBlockColor(Protocol.PermissionTakeover), 0.5f));
+            }
+        }
+
+        private static void SetBulkButtonColor(Button button, Color color)
+        {
+            if (button == null) return;
+            button.transition = Selectable.Transition.None;
+            if (button.targetGraphic is Image image) image.color = color;
+            var label = button.GetComponentInChildren<Text>(true);
+            if (label != null) label.color = new Color(243f / 255f, 247f / 255f, 249f / 255f, 1f);
         }
 
         private void AddModBulkButton(string name, string text, Action onClick)
@@ -339,22 +369,25 @@ namespace IcarusII.UI
                 });
             }
 
+            mods.Sort((a, b) =>
+            {
+                var byName = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                return byName != 0 ? byName : string.Compare(a.Guid, b.Guid, StringComparison.OrdinalIgnoreCase);
+            });
+
             var enabled = 0;
             foreach (var mod in mods) if (mod.Enabled) enabled++;
 
-            var shown = 0;
-            foreach (var mod in mods)
-            {
-                if (!MatchesMod(mod)) continue;
-                RenderModRow(mod);
-                shown++;
-            }
-            if (shown == 0) AddEmptyRow(Strings.Get("settings.tools.mod.empty"));
+            var visibleMods = new List<ModEntry>();
+            foreach (var mod in mods) if (MatchesMod(mod)) visibleMods.Add(mod);
+            if (visibleMods.Count > 0) AddGroupTitle(ModGroup, visibleMods.Count);
+            foreach (var mod in visibleMods) RenderModRow(mod);
+            if (visibleMods.Count == 0) AddEmptyRow(Strings.Get("settings.tools.mod.empty"));
 
             if (_view.ToolsLegend != null)
                 _view.ToolsLegend.text =
                     $"{Strings.Get("settings.tools.mod.legend")}  " +
-                    Strings.Get("settings.tools.mod.count", mods.Count, enabled);
+                    $"{Strings.Get("settings.tools.mod.count", mods.Count, enabled)}\n{_legend}";
             _modVersion = ModManifest.Version;
         }
 
@@ -459,6 +492,9 @@ namespace IcarusII.UI
             var node = NewRow();
             if (node == null) return;
             var row = BindRow(node);
+            if (row.Toggle != null) row.Toggle.gameObject.SetActive(false);
+            var rowLayout = node.GetComponent<HorizontalLayoutGroup>();
+            if (rowLayout != null) rowLayout.padding.left = 0;
             var rowBg = node.GetComponent<Image>();
             if (rowBg != null)
             {
@@ -492,72 +528,87 @@ namespace IcarusII.UI
                 row.Description.gameObject.SetActive(true);
                 row.Description.color = new Color(1f, 1f, 1f, mod.Enabled ? 0.55f : 0.3f);
             }
-            var stateWasNull = row.State == null;
-            var toggleIndex = row.Toggle != null ? row.Toggle.transform.GetSiblingIndex() : -1;
-            if (stateWasNull) row.State = CreateModStateText(row, node);
+            if (row.StatePill == null && row.AccessPill != null)
+            {
+                var stateGo = UnityEngine.Object.Instantiate(row.AccessPill.gameObject, node.transform, false);
+                stateGo.name = "mod-state-pill";
+                row.StatePill = stateGo.GetComponent<Image>();
+                row.State = stateGo.GetComponentInChildren<Text>(true);
+                var stateButton = stateGo.GetComponent<Button>();
+                if (stateButton != null)
+                {
+                    stateButton.onClick.RemoveAllListeners();
+                    stateButton.onClick.AddListener(() => ToggleMod(mod.Guid));
+                }
+                var stateLayout = stateGo.GetComponent<LayoutElement>();
+                if (stateLayout != null)
+                {
+                    stateLayout.preferredWidth = 112f;
+                    stateLayout.preferredHeight = 36f;
+                    stateLayout.flexibleWidth = 0f;
+                }
+                if (row.State != null)
+                {
+                    row.State.fontSize = 16;
+                    row.State.fontStyle = FontStyle.Normal;
+                    row.State.horizontalOverflow = HorizontalWrapMode.Overflow;
+                    row.State.verticalOverflow = VerticalWrapMode.Overflow;
+                }
+            }
             if (row.State != null)
             {
                 row.State.text = mod.Enabled
                     ? Strings.Get("settings.tools.mod.enabled")
                     : Strings.Get("settings.tools.mod.disabled");
-                row.State.color = mod.Enabled
-                    ? new Color(0.53f, 0.9f, 0.69f, 1f)
-                    : new Color(1f, 1f, 1f, 0.5f);
+                var stateAccent = StateAccentColor(mod.Enabled);
+                row.State.color = stateAccent;
+                if (row.StatePill != null)
+                    row.StatePill.color = WithAlpha(stateAccent, 0.22f);
             }
             if (row.Access != null)
             {
                 row.Access.text = TierLabel(mod.Permission);
-                row.Access.color = TierColor(mod.Permission);
+                row.Access.fontSize = 16;
+                row.Access.fontStyle = FontStyle.Normal;
+                row.Access.color = TierBlockColor(mod.Permission);
+                row.Access.horizontalOverflow = HorizontalWrapMode.Overflow;
+                row.Access.verticalOverflow = VerticalWrapMode.Overflow;
             }
             if (row.AccessPill != null)
             {
-                var color = TierColor(mod.Permission);
-                row.AccessPill.color = new Color(color.r, color.g, color.b, mod.Enabled ? 0.16f : 0.07f);
+                row.AccessPill.color = WithAlpha(TierBlockColor(mod.Permission), 0.22f);
+                var accessLayout = row.AccessPill.GetComponent<LayoutElement>();
+                if (accessLayout != null)
+                {
+                    accessLayout.preferredWidth = 112f;
+                    accessLayout.preferredHeight = 36f;
+                    accessLayout.flexibleWidth = 0f;
+                }
             }
             var pillButton = FindComponent<Button>(node.transform, "info/name-row/access-pill");
             if (pillButton != null) pillButton.onClick.AddListener(() => CycleModPermission(mod.Guid));
             var accessPill = row.AccessPill != null ? row.AccessPill.transform : null;
-            if (accessPill != null)
+            if (accessPill != null) accessPill.SetParent(node.transform, false);
+            if (row.StatePill != null) row.StatePill.transform.SetAsLastSibling();
+            var barGo = new GameObject("mod-permission-bar", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            barGo.transform.SetParent(node.transform, false);
+            var barImage = barGo.GetComponent<Image>();
+            if (barImage != null)
             {
-                accessPill.SetParent(node.transform, false);
-                if (stateWasNull && row.State != null && toggleIndex >= 0)
-                    row.State.transform.SetSiblingIndex(toggleIndex);
-                if (row.State != null) accessPill.SetSiblingIndex(row.State.transform.GetSiblingIndex() + 1);
-                else if (toggleIndex >= 0) accessPill.SetSiblingIndex(toggleIndex);
+                barImage.color = TierBlockColor(mod.Permission);
+                barImage.raycastTarget = false;
             }
-            if (row.Toggle != null) row.Toggle.transform.SetAsLastSibling();
-            if (row.Switch != null) row.Switch.SetToggleNoEvent(mod.Enabled);
-            if (row.Toggle != null) row.Toggle.onClick.AddListener(() => ToggleMod(mod.Guid));
+            var barLayout = barGo.GetComponent<LayoutElement>();
+            barLayout.preferredWidth = 8f;
+            barLayout.preferredHeight = 36f;
+            barLayout.flexibleWidth = 0f;
+            barLayout.flexibleHeight = 1f;
+            barGo.transform.SetAsFirstSibling();
             var rowButton = node.GetComponent<Button>();
             if (rowButton == null) rowButton = node.AddComponent<Button>();
             rowButton.targetGraphic = rowBg;
             rowButton.transition = Selectable.Transition.None;
             rowButton.onClick.AddListener(() => ToggleMod(mod.Guid));
-        }
-
-        private static Text CreateModStateText(RowBinding row, GameObject node)
-        {
-            var template = row.Id ?? row.Description ?? row.Name;
-            if (template == null) return null;
-            var go = UnityEngine.Object.Instantiate(template.gameObject, node.transform, false);
-            go.name = "mod-state";
-            var text = go.GetComponent<Text>();
-            if (text == null)
-            {
-                UnityEngine.Object.Destroy(go);
-                return null;
-            }
-            var layout = go.GetComponent<LayoutElement>();
-            if (layout == null) layout = go.AddComponent<LayoutElement>();
-            layout.preferredWidth = 44f;
-            layout.preferredHeight = 18f;
-            layout.flexibleWidth = 0f;
-            layout.flexibleHeight = 0f;
-            text.fontSize = 14;
-            text.alignment = TextAnchor.MiddleRight;
-            text.horizontalOverflow = HorizontalWrapMode.Overflow;
-            text.verticalOverflow = VerticalWrapMode.Overflow;
-            return text;
         }
 
         private GameObject NewRow()
@@ -616,6 +667,26 @@ namespace IcarusII.UI
             if (tier == Protocol.PermissionTakeover) return new Color(0.99f, 0.59f, 0.37f, 1f);
             if (tier == Protocol.PermissionReadonly) return new Color(0.72f, 0.72f, 0.72f, 1f);
             return new Color(0.35f, 0.75f, 1f, 1f);
+        }
+
+        private static Color TierBlockColor(string tier)
+        {
+            if (tier == Protocol.PermissionTakeover) return new Color(255f / 255f, 150f / 255f, 94f / 255f, 1f);
+            if (tier == Protocol.PermissionReadonly) return new Color(124f / 255f, 166f / 255f, 190f / 255f, 1f);
+            return new Color(90f / 255f, 191f / 255f, 255f / 255f, 1f);
+        }
+
+        private static Color StateAccentColor(bool enabled, float alpha = 1f)
+        {
+            var color = enabled
+                ? new Color(115f / 255f, 229f / 255f, 140f / 255f, 1f)
+                : new Color(138f / 255f, 151f / 255f, 160f / 255f, 1f);
+            return WithAlpha(color, alpha);
+        }
+
+        private static Color WithAlpha(Color color, float alpha)
+        {
+            return new Color(color.r, color.g, color.b, alpha);
         }
 
         private void RenderChips()
