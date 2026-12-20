@@ -157,6 +157,11 @@ namespace IcarusII
         /// <summary>已经回放过历史的存档；同一存档重连时不重复粘贴历史。</summary>
         private string _historyReplayedFor;
 
+        /// <summary>其它窗口改了同存档的会话：主线程空闲时重新绑定一次拿共享快照。</summary>
+        private bool _sharedRefreshPending;
+        private bool _sharedRefreshHistoryAll;
+        private readonly HashSet<string> _sharedRefreshHistoryIds = new HashSet<string>();
+        private bool _suppressSaveBoundNotices;
 
         /// <summary>欢迎语只补一次，之后即使清空记录也不再打扰。</summary>
         private bool _welcomeShown;
@@ -239,6 +244,9 @@ namespace IcarusII
             if (_initFailed) return;
 
             _dispatcher.Drain(MainThreadBudgetMs, ex => Log.LogError($"主线程任务异常：{ex}"));
+
+            // 其它窗口改了同存档历史：本窗空闲时合并刷新一次。
+            FlushSharedRefresh();
 
             // 先同步存档绑定：换档后旧工具调用必须在同帧被取消，不能带着新档的数据返回。
             SyncSaveBinding();
@@ -426,6 +434,9 @@ namespace IcarusII
 
             if (!_launcher.TryPrepare(out var options, out var error, cancellationToken))
                 return error ?? "未知错误";
+            // 共享 sidecar 交付后不再归本窗口所有：本窗口退出只关自己的 WS，
+            // sidecar 由最后一个连接断开后的宽限计时自行退出。
+            _launcher.ReleaseOwnership();
 
             if (cancellationToken.IsCancellationRequested)
                 return "插件正在卸载，取消创建 sidecar 客户端。";
@@ -652,6 +663,10 @@ namespace IcarusII
 
                 case Protocol.ConversationActivity:
                     OnConversationActivity(ConversationActivityInfo.Parse(payload));
+                    break;
+
+                case Protocol.WorkspaceChanged:
+                    OnWorkspaceChanged(payload);
                     break;
 
                 case Protocol.ConversationRenamed:
@@ -1874,6 +1889,8 @@ namespace IcarusII
             Post(() =>
             {
                 if (_chat == null) return;
+                var sharedRefresh = _suppressSaveBoundNotices;
+                _suppressSaveBoundNotices = false;
 
                 if (string.IsNullOrEmpty(info.SaveKey))
                 {
@@ -1899,14 +1916,17 @@ namespace IcarusII
                     _chat.ClearTranscript();
                     _chat.ApplyConversations(conversations, activeId);
 
-                    if (!info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
-                    else if (info.MessageCount > 0)
-                        _chat.AppendSystem(Strings.Get("save.bound", name, info.MessageCount));
-                    else
-                        _chat.AppendSystem(Strings.Get("save.bound.nocount", name));
+                    if (!sharedRefresh)
+                    {
+                        if (!info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
+                        else if (info.MessageCount > 0)
+                            _chat.AppendSystem(Strings.Get("save.bound", name, info.MessageCount));
+                        else
+                            _chat.AppendSystem(Strings.Get("save.bound.nocount", name));
+                    }
 
                     // 沙盒工具会关闭该存档的成就，玩家必须知道 AI 当前拿到了这部分权限。
-                    if (GameRefs.SandboxToolsEnabled && info.SaveKey != _sandboxNoticeFor)
+                    if (!sharedRefresh && GameRefs.SandboxToolsEnabled && info.SaveKey != _sandboxNoticeFor)
                     {
                         _chat.AppendSystem(Strings.Get("save.sandbox"));
                         _sandboxNoticeFor = info.SaveKey;
@@ -1922,13 +1942,16 @@ namespace IcarusII
                     if (!string.IsNullOrEmpty(activeId) && activeId != _chat.ActiveConversationId)
                         _chat.ClearTranscript();
                     _chat.ApplyConversations(conversations, activeId);
-                    if (!info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
+                    if (!sharedRefresh && !info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
                 }
 
-                _streaming = false;
-                _agentRunning = false;
-                _chat.SetBusy(false);
-                _chat.SetStatus(Strings.Get("status.ready"), OkColor);
+                if (!sharedRefresh)
+                {
+                    _streaming = false;
+                    _agentRunning = false;
+                    _chat.SetBusy(false);
+                    _chat.SetStatus(Strings.Get("status.ready"), OkColor);
+                }
             });
         }
 
@@ -2058,6 +2081,46 @@ namespace IcarusII
             {
                 _chat?.SetConversationActivity(info.ConversationId, info.State, info.Reason);
             });
+        }
+
+        /// <summary>
+        /// 另一个窗口改了同一存档的共享历史：本窗空闲时重发一次 save.bind 拉最新快照。
+        /// 本窗自己正在流式回答时不打断，等 idle 后再刷新（合并多次通知只刷一次）。
+        /// </summary>
+        private void OnWorkspaceChanged(JsonValue payload)
+        {
+            var saveKey = payload["saveKey"].AsString(null);
+            if (string.IsNullOrEmpty(saveKey)) return;
+            var conversationId = payload["conversationId"].AsString(null);
+            var touchesHistory = false;
+            foreach (var scope in payload["scopes"].Items)
+            {
+                if (scope.AsString("") == "history") touchesHistory = true;
+            }
+            Post(() =>
+            {
+                if (_saveKey != saveKey || _client == null ||
+                    _client.State != ConnectionState.Ready || _chat == null) return;
+                _sharedRefreshPending = true;
+                if (!touchesHistory) return;
+                if (string.IsNullOrEmpty(conversationId)) _sharedRefreshHistoryAll = true;
+                else _sharedRefreshHistoryIds.Add(conversationId);
+            });
+        }
+
+        /// <summary>主线程调用：空闲时把跨窗口失效合并成一次 save.bind 刷新。</summary>
+        private void FlushSharedRefresh()
+        {
+            if (!_sharedRefreshPending || _streaming || _agentRunning) return;
+            _sharedRefreshPending = false;
+            var activeId = _chat?.ActiveConversationId;
+            var touchesActive = _sharedRefreshHistoryAll ||
+                (!string.IsNullOrEmpty(activeId) && _sharedRefreshHistoryIds.Contains(activeId));
+            _sharedRefreshHistoryAll = false;
+            _sharedRefreshHistoryIds.Clear();
+            if (touchesActive) _historyReplayedFor = null;
+            _suppressSaveBoundNotices = true;
+            _saveSynced = false;
         }
 
         private void OnConversationUpdated(ConversationEventInfo info)

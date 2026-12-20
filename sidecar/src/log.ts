@@ -76,6 +76,11 @@ function write(level: LogLevel, msg: string, fields?: LogFields): void {
   }
 }
 
+// 共享 sidecar 可以活得比拉起它的窗口久；窗口退出后父进程的重定向管道关闭，
+// 后续写 stderr 会产生 EPIPE。忽略管道错误，不能让它触发 uncaughtException 把共享服务带走。
+process.stderr.on('error', () => { /* 日志管道断了不崩 */ });
+process.stdout.on('error', () => { /* READY 后 stdout 已无用，同理 */ });
+
 export interface Logger {
   debug(msg: string, fields?: LogFields): void;
   info(msg: string, fields?: LogFields): void;

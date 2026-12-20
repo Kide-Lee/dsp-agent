@@ -66,6 +66,11 @@ export const MessageType = {
   // A.13：会话置顶（只影响左侧列表排序）
   ConversationPin: 'conversation.pin',
   ConversationPinned: 'conversation.pinned',
+  /**
+   * 共享 sidecar 多窗口：其它窗口改了同一存档的会话/历史后通知本窗口刷新。
+   * 只带失效范围，不带正文；客户端收到后重新取快照。
+   */
+  WorkspaceChanged: 'workspace.changed',
   // M4e：删除一个问答回合（附录 A.7）
   HistoryDelete: 'history.delete',
   HistoryDeleted: 'history.deleted',

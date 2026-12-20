@@ -275,6 +275,8 @@ export interface AgentRunner {
   onSandboxChanged?(enabled: boolean): void;
   /** save.bind 带来的玩家已解锁蓝图档位；null = 未知/解绑。 */
   onBlueprintTiers?(tiers: BlueprintTiers | null): void;
+  /** 多客户端：另一个连接改了本连接当前存档的某个会话；释放缓存并重新读取。 */
+  onWorkspaceChanged?(conversationId: string | null): void;
   /**
    * 读取某个存档最近的对话历史，供 UI 进入存档后回放。
    * 只读会话文件，不建模型会话、不联网、不改变当前 saveKey。
@@ -921,6 +923,31 @@ export interface PiAgentOptions {
    * 游戏内 UI 不暴露这个开关，避免玩家把线上行为改成不可复现的状态。
    */
   systemPromptFile?: string;
+  /** 所有连接共用的并发闸门；缺省时本实例自己最多同时跑 3 个会话。 */
+  runLimiter?: RunLimiter;
+}
+
+/** 单 sidecar 多窗口共用的解析额度：所有连接合计最多同时跑指定数量。 */
+export class RunLimiter {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly capacity = 3) {}
+
+  async acquire(): Promise<void> {
+    if (this.active < this.capacity) {
+      this.active += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => this.waiters.push(resolve));
+    this.active += 1;
+  }
+
+  release(): void {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.waiters.shift();
+    if (next) next();
+  }
 }
 
 /** 记录没有会话归属（老数据）或归属相同，才允许被这次会话级删除命中。 */
@@ -1415,10 +1442,8 @@ export class PiAgent implements AgentRunner {
   private readonly slots = new Map<string, ConversationSlot>();
   /** 每会话一条 prompt 队列：同一会话串行，不同会话并行。 */
   private readonly runQueues = new Map<string, Promise<void>>();
-  /** 进程级并行上限，避免一次创建过多模型请求/工具调用。 */
-  private readonly maxParallelRuns = 3;
-  private activeRuns = 0;
-  private readonly runWaiters: Array<() => void> = [];
+  /** 进程级并行上限（可跨连接共用）；避免一次创建过多模型请求/工具调用。 */
+  private readonly runLimiter: RunLimiter;
   /** 正在建立 pi session、还没挂上 slot.run 的回合；用于让 abort 不落空。 */
   private readonly startingRuns = new Set<string>();
   private readonly pendingAborts = new Set<string>();
@@ -1454,6 +1479,7 @@ export class PiAgent implements AgentRunner {
     this.agentDir = join(options.dataDir, 'agent');
     this.store = options.store;
     this.host = options.host;
+    this.runLimiter = options.runLimiter ?? new RunLimiter(3);
     // 启用/禁用扩展工具后，下一轮重建会话；回合中则延后。
     this.host.onToolsetChanged = () => {
       if (this.isRunning()) {
@@ -1574,6 +1600,22 @@ export class PiAgent implements AgentRunner {
       return;
     }
     this.teardown();
+  }
+
+  /** 另一个连接改了本人当前存档的会话：别的连接有自己的 agent，本实例只需丢弃旧缓存。 */
+  onWorkspaceChanged(conversationId: string | null): void {
+    if (conversationId) {
+      if (this.isRunning(conversationId)) return;
+      this.disposeSlot(conversationId);
+      if (this.activeConversationId === conversationId) {
+        this.activeConversationId = null;
+        this.activeConversationDraft = false;
+        this.activeConversationDraftTitle = null;
+        this.conversationSaveKey = null;
+      }
+      return;
+    }
+    if (!this.isRunning()) this.teardown();
   }
 
   /** 换档/关闭：所有会话的当前回合都结束；收尾由各自的 runOnce 负责。 */
@@ -3167,20 +3209,13 @@ export class PiAgent implements AgentRunner {
     this.pendingTeardown = false;
   }
 
-  /** 进程级并发闸门：最多同时跑 maxParallelRuns 个会话。 */
+  /** 进程级并发闸门：所有共用此 limiter 的连接合计上限。 */
   private async acquireRunSlot(): Promise<void> {
-    if (this.activeRuns < this.maxParallelRuns) {
-      this.activeRuns += 1;
-      return;
-    }
-    await new Promise<void>((resolve) => this.runWaiters.push(resolve));
-    this.activeRuns += 1;
+    await this.runLimiter.acquire();
   }
 
   private releaseRunSlot(): void {
-    this.activeRuns = Math.max(0, this.activeRuns - 1);
-    const next = this.runWaiters.shift();
-    if (next) next();
+    this.runLimiter.release();
   }
 
   run(

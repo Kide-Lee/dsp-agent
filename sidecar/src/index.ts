@@ -17,13 +17,13 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DEFAULT_PORT, PROTOCOL_VERSION, isLoopbackHost } from './protocol.js';
-import { EchoAgent, PiAgent, type AgentRunner } from './agent.js';
+import { EchoAgent, PiAgent, RunLimiter, type AgentRunner } from './agent.js';
 import { CONFIG_FILE_NAME, ConfigStore, DEFAULT_MODEL, DEFAULT_PROVIDER } from './config.js';
 import { errorFields, log, setLevel } from './log.js';
 import { startServer, type RunningServer } from './server.js';
@@ -140,10 +140,11 @@ function createAgent(
   host: GameToolHost,
   kb: KnowledgeStore,
   systemPromptFile?: string,
+  runLimiter?: RunLimiter,
 ): AgentRunner {
   return kind === 'echo'
     ? new EchoAgent()
-    : new PiAgent({ dataDir, store, host, kb, systemPromptFile });
+    : new PiAgent({ dataDir, store, host, kb, systemPromptFile, runLimiter });
 }
 
 export function newToken(): string {
@@ -157,6 +158,9 @@ interface RuntimeFile {
   pid: number;
   startedAt: string;
   version: string;
+  /** 多窗口共享 sidecar 标志；旧版没有该字段。 */
+  shared: boolean;
+  protocol: number;
 }
 
 function runtimePathFor(dataDir: string): string {
@@ -167,7 +171,10 @@ function writeRuntimeFile(dataDir: string, runtime: RuntimeFile): string {
   mkdirSync(dataDir, { recursive: true });
   const target = runtimePathFor(dataDir);
   // 仅本机用户可读（协议 §1：token 只在本机可读的 runtime.json 里）。
-  writeFileSync(target, `${JSON.stringify(runtime, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  const tmp = `${target}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(runtime, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  // 同目录 rename 原子替换：其它窗口读到的永远是完整 JSON。
+  renameSync(tmp, target);
   return target;
 }
 
@@ -205,6 +212,8 @@ async function runServe(args: ServeArgs): Promise<void> {
     pid: process.pid,
     startedAt: new Date().toISOString(),
     version: SERVER_VERSION,
+    shared: true,
+    protocol: PROTOCOL_VERSION,
   };
 
   // 数据目录要先建出来：config.json 与 runtime.json 都落在这里。
@@ -222,17 +231,26 @@ async function runServe(args: ServeArgs): Promise<void> {
     // echo 不需要凭证：ready.config.state 恒为 ready，prompt 不会被拦。
     requireApiKey: args.agentKind === 'pi',
   });
-  const host = new GameToolHost();
   const kbStore = new KnowledgeStore(args.dataDir);
   const knowledge = new KnowledgeManager({ store: kbStore, logger: log });
-  const agent = createAgent(
-    args.agentKind,
-    config,
-    args.dataDir,
-    host,
-    kbStore,
-    args.systemPromptFile,
-  );
+  // 每窗口一条 WebSocket，各自一个 PiAgent/ToolHost（存档、沙盒、能力互不覆盖）；
+  // 所有实例共享同一 ConfigStore、磁盘历史，以及同一个全局并行闸门。
+  const runLimiter = new RunLimiter(3);
+  const agents: AgentRunner[] = [];
+  const createConnectionAgent = (): AgentRunner => {
+    const host = new GameToolHost();
+    const created = createAgent(
+      args.agentKind,
+      config,
+      args.dataDir,
+      host,
+      kbStore,
+      args.systemPromptFile,
+      runLimiter,
+    );
+    agents.push(created);
+    return created;
+  };
 
   let server: RunningServer;
   try {
@@ -241,7 +259,7 @@ async function runServe(args: ServeArgs): Promise<void> {
       port: args.port,
       token: args.token,
       version: SERVER_VERSION,
-      agent,
+      createAgent: createConnectionAgent,
       config,
       knowledge,
       // M2/M3：按 hello.capabilities 决定游戏工具；kb_* 始终注册。
@@ -269,7 +287,9 @@ async function runServe(args: ServeArgs): Promise<void> {
   } catch (err) {
     log.error('写入 runtime.json 失败', { dataDir: args.dataDir, ...errorFields(err) });
     await server.close();
-    agent.dispose();
+    for (const created of agents.splice(0)) {
+      try { created.dispose(); } catch (err) { log.warn('释放 agent 时出错', errorFields(err)); }
+    }
     process.exitCode = 1;
     return;
   }
@@ -279,7 +299,7 @@ async function runServe(args: ServeArgs): Promise<void> {
     runtimeFile,
     version: SERVER_VERSION,
     protocol: PROTOCOL_VERSION,
-    agent: `${agent.info.provider}/${agent.info.model}`,
+    agent: `${config.get().provider}/${config.get().model}`,
     agentKind: args.agentKind,
     configState: config.view().state,
     apiKey: config.maskedApiKey,
@@ -290,10 +310,15 @@ async function runServe(args: ServeArgs): Promise<void> {
   // stdout 只留给这一行，测试脚本靠它抓端口与 token。
   process.stdout.write(`READY ${JSON.stringify({ port: server.port, token: args.token })}\n`);
 
+  const startedAt = Date.now();
+  const IDLE_GRACE_MS = 10000;
+  const STARTUP_IDLE_MS = 30000;
   let shuttingDown = false;
+  let lifecycleTimer: NodeJS.Timeout | null = null;
   const shutdown = async (reason: string, exitCode = 0): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (lifecycleTimer) clearInterval(lifecycleTimer);
     log.info('开始退出', { reason });
     try {
       await server.close();
@@ -301,7 +326,9 @@ async function runServe(args: ServeArgs): Promise<void> {
       log.error('关闭服务时出错', errorFields(err));
     }
     try {
-      agent.dispose();
+      for (const created of agents.splice(0)) {
+        try { created.dispose(); } catch (err) { log.warn('释放 agent 时出错', errorFields(err)); }
+      }
     } catch (err) {
       log.warn('释放 agent 时出错', errorFields(err));
     }
@@ -324,6 +351,31 @@ async function runServe(args: ServeArgs): Promise<void> {
     log.error('未处理的 Promise 拒绝', errorFields(reason));
     void shutdown('unhandledRejection', 1);
   });
+
+  // 共享 sidecar 不跟随任何单个游戏子进程的生命周期：有人连着就活着；
+  // 最后一条已认证连接断开后宽限 10 秒自退；拉起后 30 秒一直没人来也自退。
+  let sawReady = false;
+  let idleSince: number | null = null;
+  lifecycleTimer = setInterval(() => {
+    if (shuttingDown) return;
+    if (server.readyConnectionCount() > 0) {
+      sawReady = true;
+      idleSince = null;
+      return;
+    }
+    const now = Date.now();
+    if (!sawReady) {
+      if (now - startedAt >= STARTUP_IDLE_MS) void shutdown('idle-no-client');
+      return;
+    }
+    if (idleSince === null) {
+      idleSince = now;
+      log.info('最后一个窗口已断开，等待宽限后退出', { idleGraceMs: IDLE_GRACE_MS });
+      return;
+    }
+    if (now - idleSince >= IDLE_GRACE_MS) void shutdown('idle');
+  }, 250);
+  lifecycleTimer.unref?.();
 }
 
 interface CliValues {

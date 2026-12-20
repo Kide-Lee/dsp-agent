@@ -10,13 +10,20 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
-import { CLOSE_GOING_AWAY, MAX_FRAME_BYTES, isLoopbackHost } from './protocol.js';
+import {
+  CLOSE_GOING_AWAY,
+  MAX_FRAME_BYTES,
+  MessageType,
+  isLoopbackHost,
+  type JsonObject,
+} from './protocol.js';
 import type { AgentRunner } from './agent.js';
 import type { ConfigStore } from './config.js';
 import type { KnowledgeManager } from './kb/manager.js';
 import { errorFields, log as rootLog } from './log.js';
 import { Session, type SocketLike } from './session.js';
 import { GameLockManager } from './tools/locks.js';
+import { RunRegistry } from './workspace.js';
 
 /**
  * 传输层硬上限：给应用层 8 MiB 判定留出余量。
@@ -34,8 +41,10 @@ export interface ServerOptions {
   port: number;
   token: string;
   version: string;
-  /** 本次进程的 agent（所有连接共享）。 */
-  agent: AgentRunner;
+  /** 旧单连接模式：所有连接共享一个 agent（旧测试用）。 */
+  agent?: AgentRunner;
+  /** 多窗口模式：每个已认证连接一个独立 agent（仍共享 ConfigStore 与磁盘历史）。 */
+  createAgent?: () => AgentRunner;
   /** 配置存储（所有连接共享）。 */
   config: ConfigStore;
   /** 知识库编排（所有连接共享）。 */
@@ -52,7 +61,52 @@ export interface RunningServer {
   readonly port: number;
   readonly url: string;
   connectionCount(): number;
+  readyConnectionCount(): number;
   close(): Promise<void>;
+}
+
+interface WorkspaceChange {
+  saveKey: string | null;
+  conversationId?: string | null;
+  scopes: Array<'conversations' | 'history' | 'pins' | 'activity'>;
+  reason: string;
+}
+
+function sharedChangeFor(type: string, payload: JsonObject | undefined): WorkspaceChange | null {
+  if (!payload) return null;
+  const p = payload;
+  const saveKey = typeof p['saveKey'] === 'string' ? p['saveKey'] : null;
+  const conv = typeof p['conversationId'] === 'string'
+    ? p['conversationId']
+    : (p['conversation'] && typeof p['conversation'] === 'object' &&
+       typeof (p['conversation'] as JsonObject)['id'] === 'string'
+      ? (p['conversation'] as JsonObject)['id'] as string : null);
+  const ok = p['ok'] !== false;
+  switch (type) {
+    case MessageType.ConversationCreated:
+      return { saveKey, conversationId: conv, scopes: ['conversations', 'activity'], reason: 'created' };
+    case MessageType.ConversationUpdated:
+      return { saveKey, conversationId: conv, scopes: ['conversations'], reason: 'updated' };
+    case MessageType.ConversationRenamed:
+      return ok ? { saveKey, conversationId: conv, scopes: ['conversations'], reason: 'renamed' } : null;
+    case MessageType.ConversationPinned:
+      return ok ? { saveKey, conversationId: conv, scopes: ['conversations'], reason: 'pinned' } : null;
+    case MessageType.ConversationDeleted:
+      return ok ? { saveKey, conversationId: conv, scopes: ['conversations', 'history', 'activity'], reason: 'deleted' } : null;
+    case MessageType.HistoryDeleted:
+      return ok ? { saveKey, conversationId: conv, scopes: ['history', 'conversations'], reason: 'history-deleted' } : null;
+    case MessageType.HistoryCompactionUndone:
+      return ok ? { saveKey, conversationId: conv, scopes: ['history'], reason: 'history-compaction-undone' } : null;
+    case MessageType.ContextCompacted:
+      return { saveKey, conversationId: conv, scopes: ['history'], reason: 'compacted' };
+    case MessageType.Message:
+      if (p['final'] !== true) return null;
+      return { saveKey, conversationId: conv, scopes: ['history', 'conversations', 'activity'], reason: 'reply' };
+    case MessageType.ConversationActivity:
+      return { saveKey, conversationId: conv, scopes: ['activity'], reason: 'activity' };
+    default:
+      return null;
+  }
 }
 
 function toBuffer(data: RawData): Buffer {
@@ -105,6 +159,10 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         status: 'ok',
         version: options.version,
         uptimeMs: Date.now() - startedAt,
+        shared: true,
+        pid: process.pid,
+        connections: { total: sessions.size, ready: [...sessions].filter((session) => session.isReady).length },
+        idleGraceMs: 10000,
       });
       return;
     }
@@ -119,7 +177,59 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   });
 
   const sessions = new Set<Session>();
+  const sessionAgents = new Map<Session, AgentRunner>();
   const gameLocks = new GameLockManager();
+  const runRegistry = new RunRegistry();
+  if (!options.agent && !options.createAgent) {
+    throw new Error('startServer requires agent or createAgent');
+  }
+
+  const emitOutgoing = (
+    origin: Session,
+    originAgent: AgentRunner,
+    type: string,
+    payload: JsonObject | undefined,
+    boundSaveKey: string | null,
+  ): void => {
+    if (!options.createAgent || !payload) return;
+    if (type === MessageType.ConfigState) {
+      for (const peer of sessions) {
+        if (peer === origin || !peer.isReady) continue;
+        try { sessionAgents.get(peer)?.onConfigChanged(); } catch (err) {
+          logger.warn('同步配置到其它连接失败', errorFields(err));
+        }
+        peer.notifyFromServer(MessageType.ConfigState, payload);
+      }
+      return;
+    }
+    const change = sharedChangeFor(type, payload);
+    if (!change || !boundSaveKey) return;
+    change.saveKey = boundSaveKey;
+    if (type === MessageType.ConversationActivity) {
+      for (const peer of sessions) {
+        if (peer === origin || !peer.isReady || peer.currentSaveKey !== boundSaveKey) continue;
+        peer.notifyFromServer(MessageType.ConversationActivity, payload);
+      }
+      return;
+    }
+    const message: JsonObject = {
+      saveKey: boundSaveKey,
+      scopes: change.scopes,
+      reason: change.reason,
+      origin: origin.sessionId,
+      ...(change.conversationId ? { conversationId: change.conversationId } : {}),
+    };
+    for (const peer of sessions) {
+      if (peer === origin || !peer.isReady || peer.currentSaveKey !== boundSaveKey) continue;
+      const peerAgent = sessionAgents.get(peer);
+      if (peerAgent && change.scopes.some((scope) => scope !== 'activity')) {
+        try { peerAgent.onWorkspaceChanged?.(change.conversationId ?? null); } catch (err) {
+          logger.warn('刷新其它连接的会话缓存失败', errorFields(err));
+        }
+      }
+      peer.notifyFromServer(MessageType.WorkspaceChanged, message);
+    }
+  };
 
   httpServer.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on('error', (err) => {
@@ -132,22 +242,33 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const peer = req.socket.remoteAddress ?? 'unknown';
-    const session = new Session(createSocketAdapter(ws, peer), {
+    const agent = options.createAgent ? options.createAgent() : options.agent!;
+    let session: Session;
+    session = new Session(createSocketAdapter(ws, peer), {
       token: options.token,
       serverVersion: options.version,
-      agent: options.agent,
+      agent,
       config: options.config,
       knowledge: options.knowledge,
       tools,
       debugTools: options.debugTools,
       helloTimeoutMs: options.helloTimeoutMs,
       locks: gameLocks,
+      runRegistry,
+      onOutgoing: (type, payload, saveKey) => emitOutgoing(session, agent, type, payload, saveKey),
       logger: rootLog,
     }, () => {
       sessions.delete(session);
+      sessionAgents.delete(session);
+      if (options.createAgent) {
+        try { agent.dispose(); } catch (err) {
+          logger.warn('释放连接 agent 失败', errorFields(err));
+        }
+      }
     });
 
     sessions.add(session);
+    sessionAgents.set(session, agent);
     logger.info('连接建立', { peer, total: sessions.size, path: req.url ?? '/' });
 
     ws.on('message', (data: RawData, isBinary: boolean) => {
@@ -201,6 +322,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     port: actualPort,
     url: `ws://${options.host}:${actualPort}`,
     connectionCount: () => sessions.size,
+    readyConnectionCount: () => [...sessions].filter((session) => session.isReady).length,
     close(): Promise<void> {
       if (closing) return closing;
       closing = (async () => {

@@ -26,6 +26,7 @@ namespace IcarusII.Core
         private readonly string _pluginDir;
 
         private Process _process;
+        private readonly List<Process> _detachedProcesses = new List<Process>();
         private readonly object _processGate = new object();
 
         public SidecarLauncher(PluginConfig config, ManualLogSource log, string pluginDir)
@@ -116,25 +117,54 @@ namespace IcarusII.Core
                 return true;
             }
 
-            var cleanup = SidecarOrphanCleaner.ClearOrphanOnPort(_config.SidecarPort, cancellationToken);
-            if (!cleanup.CanProceed)
+            // 先找同机已运行的新版共享 sidecar；有就作为后加入的窗口直接连。
+            if (TryDiscoverShared(dataDir, out options, out var discoverError))
             {
-                error = cleanup.Error;
-                return false;
+                _log.LogInfo($"[sidecar] 已发现共享 sidecar：{options.Host}:{options.Port}，直接连接。");
+                return true;
             }
-            if (!string.IsNullOrEmpty(cleanup.Note))
-                _log.LogWarning($"[sidecar] {cleanup.Note}");
+            if (!string.IsNullOrEmpty(discoverError))
+                _log.LogDebug($"[sidecar] 尚未发现健康共享实例：{discoverError}");
 
-            // spawnExe / spawnNode：先清掉可能残留的 runtime.json，
-            // 否则会把上一次运行的 token/端口当成这次的。
-            var runtimePath = RuntimeInfo.PathFor(dataDir);
-            TryDelete(runtimePath);
+            // 只有旧版（无共享标志）的 sidecar 才走“父游戏已死 → 孤儿”清理。
+            // 新版共享 sidecar 可以合法活得比拉起它的游戏进程久（还有别的窗口在连）。
+            var hasSharedRuntime = RuntimeInfo.TryLoad(dataDir, out var sharedRuntime, out _) && sharedRuntime.Shared;
+            if (!hasSharedRuntime)
+            {
+                var cleanup = SidecarOrphanCleaner.ClearOrphanOnPort(_config.SidecarPort, cancellationToken);
+                if (!cleanup.CanProceed)
+                {
+                    error = cleanup.Error;
+                    return false;
+                }
+                if (!string.IsNullOrEmpty(cleanup.Note))
+                    _log.LogWarning($"[sidecar] {cleanup.Note}");
+            }
 
             if (!TrySpawn(mode, dataDir, cancellationToken, out error)) return false;
 
             if (!WaitForRuntime(dataDir, cancellationToken, out var info, out error)) return false;
 
             options = BuildOptions(info.Host, info.Port, info.Token);
+            return true;
+        }
+
+        private bool TryDiscoverShared(string dataDir, out SidecarOptions options, out string error)
+        {
+            options = null;
+            error = null;
+            if (!RuntimeInfo.TryLoad(dataDir, out var existing, out var loadError))
+            {
+                error = loadError;
+                return false;
+            }
+            if (!existing.Shared)
+            {
+                error = "找到的是旧版（非共享）sidecar 的 runtime.json";
+                return false;
+            }
+            if (!SharedSidecarProbe.TryIsHealthyShared(existing, out error)) return false;
+            options = BuildOptions(existing.Host, existing.Port, existing.Token);
             return true;
         }
 
@@ -266,7 +296,13 @@ namespace IcarusII.Core
                 }
 
                 if (RuntimeInfo.TryLoad(dataDir, out info, out lastError))
-                    return true;
+                {
+                    // 两个窗口同时 spawn 时，先绑定成功的赢家会写 runtime。必须确认 pid 是自己的子进程，
+                    // 否则会把赢家的 token 当成本次尝试的回执（或过早判定成功）。
+                    if (process != null && info.Pid == process.Id) return true;
+                    lastError = $"runtime.json 的 pid={info.Pid} 不是本次子进程";
+                    info = null;
+                }
 
                 // 文件可能正在被写入（读到半截 JSON），短暂等待后重试
                 Thread.Sleep(150);
@@ -334,7 +370,21 @@ namespace IcarusII.Core
             };
         }
 
-        /// <summary>游戏退出时回收 sidecar 进程。</summary>
+        /// <summary>共享 sidecar 已成功交付：只释放本进程对子进程句柄的所有权，不结束它。</summary>
+        public void ReleaseOwnership()
+        {
+            Process proc;
+            lock (_processGate)
+            {
+                proc = _process;
+                _process = null;
+                // 保留 Process 对象以继续接收子进程输出；不能 Dispose（Dispose 会停止异步读，
+                // 后续 sidecar 日志丢失，关掉重定向管道还可能让共享进程写 stderr 失败）。
+                if (proc != null) _detachedProcesses.Add(proc);
+            }
+        }
+
+        /// <summary>仅用于回收本次启动失败、尚未交付共享服务的自有子进程。</summary>
         public void Shutdown()
         {
             Process proc;
@@ -362,12 +412,6 @@ namespace IcarusII.Core
             {
                 try { proc.Dispose(); } catch { /* ignore */ }
             }
-        }
-
-        private static void TryDelete(string path)
-        {
-            try { if (File.Exists(path)) File.Delete(path); }
-            catch { /* 残留文件由后续解析失败兜底，不阻断启动 */ }
         }
     }
 }
