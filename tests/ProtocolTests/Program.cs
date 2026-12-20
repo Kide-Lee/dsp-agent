@@ -31,6 +31,10 @@ namespace IcarusII.Tests
                 }
                 return EndToEndTests.Run(args[1], args[2]);
             }
+            if (args.Length > 0 && args[0] == "fake-sidecar-listener")
+                return SidecarOrphanCleanerTests.RunListener(args);
+            if (args.Length > 0 && args[0] == "spawn-fake-orphan")
+                return SidecarOrphanCleanerTests.SpawnOrphan(args);
 
             Section("JSON 解析");
             JsonParseTests();
@@ -73,6 +77,9 @@ namespace IcarusII.Tests
 
             Section("空间支持矩阵与 xlsx 一致");
             SpatialMatrixTests.Run();
+
+            Section("启动失败清理孤儿 sidecar");
+            SidecarOrphanCleanerTests.Run();
 
             Console.WriteLine();
             if (_failures == 0)

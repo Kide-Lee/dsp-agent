@@ -26,6 +26,7 @@ namespace IcarusII.Core
         private readonly string _pluginDir;
 
         private Process _process;
+        private readonly object _processGate = new object();
 
         public SidecarLauncher(PluginConfig config, ManualLogSource log, string pluginDir)
         {
@@ -70,15 +71,21 @@ namespace IcarusII.Core
             else log.LogWarning($"{prefix} {line}");
         }
 
-        public bool TryPrepare(out SidecarOptions options, out string error)
+        public bool TryPrepare(out SidecarOptions options, out string error, CancellationToken cancellationToken)
         {
             options = null;
             error = null;
 
+            if (cancellationToken.IsCancellationRequested)
+            {
+                error = "插件正在卸载，取消准备 sidecar。";
+                return false;
+            }
+
             if (!IcarusII.Common.Protocol.Protocol.IsLoopbackHost(_config.SidecarHost))
             {
                 error = $"Sidecar Host={_config.SidecarHost} 不是回环地址；只允许 127.0.0.1 / ::1 / localhost。";
-                _log.LogError(error);
+                _log.LogDebug(error);
                 return false;
             }
 
@@ -94,7 +101,7 @@ namespace IcarusII.Core
             }
 
             var mode = (_config.LaunchMode ?? "spawnExe").Trim();
-            _log.LogInfo($"sidecar 启动模式：{mode}；数据目录：{dataDir}");
+            _log.LogDebug($"sidecar 启动模式：{mode}；数据目录：{dataDir}");
 
             if (string.Equals(mode, "connectOnly", StringComparison.OrdinalIgnoreCase))
             {
@@ -109,20 +116,29 @@ namespace IcarusII.Core
                 return true;
             }
 
+            var cleanup = SidecarOrphanCleaner.ClearOrphanOnPort(_config.SidecarPort, cancellationToken);
+            if (!cleanup.CanProceed)
+            {
+                error = cleanup.Error;
+                return false;
+            }
+            if (!string.IsNullOrEmpty(cleanup.Note))
+                _log.LogWarning($"[sidecar] {cleanup.Note}");
+
             // spawnExe / spawnNode：先清掉可能残留的 runtime.json，
             // 否则会把上一次运行的 token/端口当成这次的。
             var runtimePath = RuntimeInfo.PathFor(dataDir);
             TryDelete(runtimePath);
 
-            if (!TrySpawn(mode, dataDir, out error)) return false;
+            if (!TrySpawn(mode, dataDir, cancellationToken, out error)) return false;
 
-            if (!WaitForRuntime(dataDir, out var info, out error)) return false;
+            if (!WaitForRuntime(dataDir, cancellationToken, out var info, out error)) return false;
 
             options = BuildOptions(info.Host, info.Port, info.Token);
             return true;
         }
 
-        private bool TrySpawn(string mode, string dataDir, out string error)
+        private bool TrySpawn(string mode, string dataDir, CancellationToken cancellationToken, out string error)
         {
             error = null;
 
@@ -182,15 +198,25 @@ namespace IcarusII.Core
                 };
                 proc.Exited += (_, __) => _log.LogWarning("[sidecar] 进程已退出");
 
-                if (!proc.Start())
+                lock (_processGate)
                 {
-                    error = "Process.Start 返回 false";
-                    return false;
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        proc.Dispose();
+                        error = "插件正在卸载，取消拉起 sidecar。";
+                        return false;
+                    }
+                    if (!proc.Start())
+                    {
+                        proc.Dispose();
+                        error = "Process.Start 返回 false";
+                        return false;
+                    }
+                    _process = proc;
                 }
 
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
-                _process = proc;
 
                 _log.LogInfo($"已拉起 sidecar：pid={proc.Id} {fileName} {arguments}");
                 return true;
@@ -202,7 +228,7 @@ namespace IcarusII.Core
             }
         }
 
-        private bool WaitForRuntime(string dataDir, out RuntimeInfo info, out string error)
+        private bool WaitForRuntime(string dataDir, CancellationToken cancellationToken, out RuntimeInfo info, out string error)
         {
             info = null;
             error = null;
@@ -212,10 +238,31 @@ namespace IcarusII.Core
 
             while (DateTime.UtcNow < deadline)
             {
-                if (_process != null && _process.HasExited)
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    error = $"sidecar 进程提前退出（exit={_process.ExitCode}）。请查看 BepInEx 日志中 [sidecar:err] 行。";
+                    error = "插件正在卸载，取消等待 sidecar 就绪。";
                     return false;
+                }
+
+                Process process;
+                lock (_processGate) { process = _process; }
+                if (process != null)
+                {
+                    try
+                    {
+                        if (process.HasExited)
+                        {
+                            var exitCode = -1;
+                            try { exitCode = process.ExitCode; } catch (InvalidOperationException) { /* 已被回收 */ }
+                            error = $"sidecar 进程提前退出（exit={exitCode}）。请查看 BepInEx 日志中 [sidecar:err] 行。";
+                            return false;
+                        }
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        error = "插件正在卸载，sidecar 进程已被回收。";
+                        return false;
+                    }
                 }
 
                 if (RuntimeInfo.TryLoad(dataDir, out info, out lastError))
@@ -290,8 +337,12 @@ namespace IcarusII.Core
         /// <summary>游戏退出时回收 sidecar 进程。</summary>
         public void Shutdown()
         {
-            var proc = _process;
-            _process = null;
+            Process proc;
+            lock (_processGate)
+            {
+                proc = _process;
+                _process = null;
+            }
             if (proc == null) return;
 
             try
