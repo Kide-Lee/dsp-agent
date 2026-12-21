@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
 using BepInEx.Logging;
@@ -40,6 +41,8 @@ namespace IcarusII
 
         /// <summary>每帧用于处理后台线程回调的时间预算（毫秒）。</summary>
         private const int MainThreadBudgetMs = 4;
+        /// <summary>启动期 sidecar 准备失败后的重试间隔（毫秒）。</summary>
+        private const int SidecarRetryIntervalMs = 5000;
 
         private static readonly Color AccentColor = new Color(0.353f, 0.749f, 1f, 1f);
         private static readonly Color OkColor = new Color(0.45f, 0.85f, 0.55f);
@@ -65,7 +68,8 @@ namespace IcarusII
         private readonly Dictionary<string, string> _toolConversations =
             new Dictionary<string, string>(StringComparer.Ordinal);
         private string _pendingHint;
-        private volatile bool _sidecarStartAttempted;
+        private readonly CancellationTokenSource _pluginLifetime = new CancellationTokenSource();
+        private readonly object _sidecarClientGate = new object();
         private bool _uiCreateFailureLogged;
         private bool _styleApplied;
         private bool _initFailed;
@@ -153,6 +157,11 @@ namespace IcarusII
         /// <summary>已经回放过历史的存档；同一存档重连时不重复粘贴历史。</summary>
         private string _historyReplayedFor;
 
+        /// <summary>其它窗口改了同存档的会话：主线程空闲时重新绑定一次拿共享快照。</summary>
+        private bool _sharedRefreshPending;
+        private bool _sharedRefreshHistoryAll;
+        private readonly HashSet<string> _sharedRefreshHistoryIds = new HashSet<string>();
+        private bool _suppressSaveBoundNotices;
 
         /// <summary>欢迎语只补一次，之后即使清空记录也不再打扰。</summary>
         private bool _welcomeShown;
@@ -220,8 +229,9 @@ namespace IcarusII
             Log.LogInfo($"数据目录：{_launcher.DataDir}");
 
             // 后台准备好 sidecar，避免首次按 R 时还要等进程启动。
+            // 启动期失败（含上一局遗留的孤儿 sidecar 占端口）每 5 秒重试，直到连上或插件卸载。
             // 全部失败路径都通过 dispatcher 回到主线程处理。
-            Task.Run(PrepareSidecar);
+            Task.Run(RunSidecarStartup);
         }
 
         private void Update()
@@ -234,6 +244,9 @@ namespace IcarusII
             if (_initFailed) return;
 
             _dispatcher.Drain(MainThreadBudgetMs, ex => Log.LogError($"主线程任务异常：{ex}"));
+
+            // 其它窗口改了同存档历史：本窗空闲时合并刷新一次。
+            FlushSharedRefresh();
 
             // 先同步存档绑定：换档后旧工具调用必须在同帧被取消，不能带着新档的数据返回。
             SyncSaveBinding();
@@ -333,6 +346,7 @@ namespace IcarusII
 
         private void OnDestroy()
         {
+            _pluginLifetime.Cancel();
             try { CancelPendingAsk("插件卸载", Protocol.CodeCancelled); } catch { /* ignore */ }
             try { CancelPendingConfirm("插件卸载"); _confirmation.Clear(); GameTether.Clear(); } catch { /* ignore */ }
             try { _advisor?.DismissAll(); } catch { /* ignore */ }
@@ -340,42 +354,117 @@ namespace IcarusII
             try { AgentMenuButton.Reset(); } catch (Exception ex) { Log?.LogWarning($"清理 Game Menu 入口失败：{ex.Message}"); }
             try { _chat?.Destroy(); } catch (Exception ex) { Log?.LogWarning($"清理 UI 失败：{ex.Message}"); }
             try { _tools?.CancelAll("插件卸载"); } catch { /* ignore */ }
-            try { _client?.Stop(); } catch (Exception ex) { Log?.LogWarning($"停止客户端失败：{ex.Message}"); }
+            SidecarClient client;
+            lock (_sidecarClientGate)
+            {
+                client = _client;
+                _client = null;
+            }
+            try { client?.Stop(); } catch (Exception ex) { Log?.LogWarning($"停止客户端失败：{ex.Message}"); }
             try { _launcher?.Shutdown(); } catch (Exception ex) { Log?.LogWarning($"回收 sidecar 失败：{ex.Message}"); }
             Instance = null;
         }
 
         // ---------------------------------------------------------------- sidecar
 
-        private void PrepareSidecar()
+        private void RunSidecarStartup()
         {
-            if (_sidecarStartAttempted) return;
-            _sidecarStartAttempted = true;
+            var token = _pluginLifetime.Token;
+            var attempt = 0;
+            string lastError = null;
 
-            try
+            while (!token.IsCancellationRequested)
             {
-                Log.LogInfo("正在准备 sidecar…");
-                if (!_launcher.TryPrepare(out var options, out var error))
+                attempt++;
+                if (attempt == 1) Log.LogInfo("正在准备 sidecar…");
+                else Log.LogDebug($"[sidecar] 正在第 {attempt} 次尝试准备…");
+                string error = null;
+                try
                 {
-                    Post(() => ShowHint(Strings.Get("hint.disconnected") + "\n" + error));
-                    Log.LogError($"sidecar 准备失败：{error}");
+                    error = TryStartSidecar(token);
+                }
+                catch (Exception ex)
+                {
+                    error = $"准备 sidecar 时异常：{ex}";
+                }
+
+                if (error is null)
+                {
+                    if (attempt > 1)
+                        Log.LogInfo($"[sidecar] 启动重试成功：第 {attempt} 次尝试已连上。");
                     return;
                 }
 
-                var client = new SidecarClient(options);
-                client.StateChanged += OnClientStateChanged;
-                client.Received += OnClientMessage;
-                client.Log += msg => Log.LogDebug($"[client] {msg}");
-                client.ConfigChanged += OnConfigChanged;
-                _client = client;
-                IcarusII.UI.ModelSettingsTab.Bind(client);   // 设置窗口的"模型"页签需要读写配置
-                client.Start();
+                try { _launcher.Shutdown(); } catch (Exception ex) { Log.LogWarning($"回收 sidecar 失败：{ex.Message}"); }
+                if (token.IsCancellationRequested)
+                {
+                    Log.LogInfo("[sidecar] 插件正在卸载，停止准备。");
+                    return;
+                }
+
+                if (attempt == 1)
+                {
+                    Log.LogError($"sidecar 准备失败：{error}；每 {SidecarRetryIntervalMs / 1000} 秒重试一次，直到连上。");
+                    Post(() => ShowHint(Strings.Get("hint.disconnected") + "\n" + error));
+                    lastError = error;
+                }
+                else if (!string.Equals(error, lastError, StringComparison.Ordinal))
+                {
+                    Log.LogWarning($"[sidecar] 重试仍失败：{error}；继续每 {SidecarRetryIntervalMs / 1000} 秒重试。");
+                    lastError = error;
+                }
+                else
+                {
+                    Log.LogDebug($"[sidecar] 重试仍失败（原因未变）：{error}");
+                }
+
+                if (token.WaitHandle.WaitOne(SidecarRetryIntervalMs))
+                {
+                    Log.LogInfo("[sidecar] 插件正在卸载，停止重试。");
+                    return;
+                }
             }
-            catch (Exception ex)
+        }
+
+        /// <summary>成功创建并启动客户端时返回 null；否则返回错误文本（不抛异常）。</summary>
+        private string TryStartSidecar(CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return "插件正在卸载，取消准备 sidecar。";
+
+            if (!_launcher.TryPrepare(out var options, out var error, cancellationToken))
+                return error ?? "未知错误";
+            // 共享 sidecar 交付后不再归本窗口所有：本窗口退出只关自己的 WS，
+            // sidecar 由最后一个连接断开后的宽限计时自行退出。
+            _launcher.ReleaseOwnership();
+
+            if (cancellationToken.IsCancellationRequested)
+                return "插件正在卸载，取消创建 sidecar 客户端。";
+
+            var client = new SidecarClient(options);
+            client.StateChanged += OnClientStateChanged;
+            client.Received += OnClientMessage;
+            client.Log += msg => Log.LogDebug($"[client] {msg}");
+            client.ConfigChanged += OnConfigChanged;
+
+            lock (_sidecarClientGate)
             {
-                Log.LogError($"准备 sidecar 时异常：{ex}");
-                Post(() => ShowHint(Strings.Get("plugin.hint.launch_failed", ex.Message)));
+                if (cancellationToken.IsCancellationRequested)
+                    return "插件正在卸载，取消创建 sidecar 客户端。";
+                _client = client;
+                try
+                {
+                    IcarusII.UI.ModelSettingsTab.Bind(client);   // 设置窗口的"模型"页签需要读写配置
+                    client.Start();
+                }
+                catch
+                {
+                    _client = null;
+                    try { client.Stop(); } catch { /* ignore */ }
+                    throw;
+                }
             }
+            return null;
         }
 
         /// <summary>
@@ -574,6 +663,10 @@ namespace IcarusII
 
                 case Protocol.ConversationActivity:
                     OnConversationActivity(ConversationActivityInfo.Parse(payload));
+                    break;
+
+                case Protocol.WorkspaceChanged:
+                    OnWorkspaceChanged(payload);
                     break;
 
                 case Protocol.ConversationRenamed:
@@ -1796,6 +1889,8 @@ namespace IcarusII
             Post(() =>
             {
                 if (_chat == null) return;
+                var sharedRefresh = _suppressSaveBoundNotices;
+                _suppressSaveBoundNotices = false;
 
                 if (string.IsNullOrEmpty(info.SaveKey))
                 {
@@ -1821,14 +1916,17 @@ namespace IcarusII
                     _chat.ClearTranscript();
                     _chat.ApplyConversations(conversations, activeId);
 
-                    if (!info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
-                    else if (info.MessageCount > 0)
-                        _chat.AppendSystem(Strings.Get("save.bound", name, info.MessageCount));
-                    else
-                        _chat.AppendSystem(Strings.Get("save.bound.nocount", name));
+                    if (!sharedRefresh)
+                    {
+                        if (!info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
+                        else if (info.MessageCount > 0)
+                            _chat.AppendSystem(Strings.Get("save.bound", name, info.MessageCount));
+                        else
+                            _chat.AppendSystem(Strings.Get("save.bound.nocount", name));
+                    }
 
                     // 沙盒工具会关闭该存档的成就，玩家必须知道 AI 当前拿到了这部分权限。
-                    if (GameRefs.SandboxToolsEnabled && info.SaveKey != _sandboxNoticeFor)
+                    if (!sharedRefresh && GameRefs.SandboxToolsEnabled && info.SaveKey != _sandboxNoticeFor)
                     {
                         _chat.AppendSystem(Strings.Get("save.sandbox"));
                         _sandboxNoticeFor = info.SaveKey;
@@ -1844,13 +1942,16 @@ namespace IcarusII
                     if (!string.IsNullOrEmpty(activeId) && activeId != _chat.ActiveConversationId)
                         _chat.ClearTranscript();
                     _chat.ApplyConversations(conversations, activeId);
-                    if (!info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
+                    if (!sharedRefresh && !info.Existed) _chat.AppendSystem(Strings.Get("save.new", name));
                 }
 
-                _streaming = false;
-                _agentRunning = false;
-                _chat.SetBusy(false);
-                _chat.SetStatus(Strings.Get("status.ready"), OkColor);
+                if (!sharedRefresh)
+                {
+                    _streaming = false;
+                    _agentRunning = false;
+                    _chat.SetBusy(false);
+                    _chat.SetStatus(Strings.Get("status.ready"), OkColor);
+                }
             });
         }
 
@@ -1980,6 +2081,46 @@ namespace IcarusII
             {
                 _chat?.SetConversationActivity(info.ConversationId, info.State, info.Reason);
             });
+        }
+
+        /// <summary>
+        /// 另一个窗口改了同一存档的共享历史：本窗空闲时重发一次 save.bind 拉最新快照。
+        /// 本窗自己正在流式回答时不打断，等 idle 后再刷新（合并多次通知只刷一次）。
+        /// </summary>
+        private void OnWorkspaceChanged(JsonValue payload)
+        {
+            var saveKey = payload["saveKey"].AsString(null);
+            if (string.IsNullOrEmpty(saveKey)) return;
+            var conversationId = payload["conversationId"].AsString(null);
+            var touchesHistory = false;
+            foreach (var scope in payload["scopes"].Items)
+            {
+                if (scope.AsString("") == "history") touchesHistory = true;
+            }
+            Post(() =>
+            {
+                if (_saveKey != saveKey || _client == null ||
+                    _client.State != ConnectionState.Ready || _chat == null) return;
+                _sharedRefreshPending = true;
+                if (!touchesHistory) return;
+                if (string.IsNullOrEmpty(conversationId)) _sharedRefreshHistoryAll = true;
+                else _sharedRefreshHistoryIds.Add(conversationId);
+            });
+        }
+
+        /// <summary>主线程调用：空闲时把跨窗口失效合并成一次 save.bind 刷新。</summary>
+        private void FlushSharedRefresh()
+        {
+            if (!_sharedRefreshPending || _streaming || _agentRunning) return;
+            _sharedRefreshPending = false;
+            var activeId = _chat?.ActiveConversationId;
+            var touchesActive = _sharedRefreshHistoryAll ||
+                (!string.IsNullOrEmpty(activeId) && _sharedRefreshHistoryIds.Contains(activeId));
+            _sharedRefreshHistoryAll = false;
+            _sharedRefreshHistoryIds.Clear();
+            if (touchesActive) _historyReplayedFor = null;
+            _suppressSaveBoundNotices = true;
+            _saveSynced = false;
         }
 
         private void OnConversationUpdated(ConversationEventInfo info)
@@ -2700,6 +2841,14 @@ namespace IcarusII
             }
             _promptById[id] = text;
             _chat.SetStatus(Strings.Get("status.thinking"), AccentColor);
+        }
+
+        /// <summary>
+        /// 外部脚本直接调用聊天框提交；只走既有 Submitted/调试工具链。
+        /// </summary>
+        public static bool SubmitChatFromScript(string text)
+        {
+            return Instance != null && Instance._chat != null && Instance._chat.SubmitTextFromScript(text);
         }
 
         /// <summary>A.15：玩家点了「中断」。sidecar 收尾后回 interrupted 终稿。</summary>

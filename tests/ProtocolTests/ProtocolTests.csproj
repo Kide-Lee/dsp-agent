@@ -21,6 +21,8 @@
     <Compile Include="../../mod/src/Shared/**/*.cs" />
     <!-- 确认/租约服务不依赖 UnityEngine，直接编进测试程序 -->
     <Compile Include="../../mod/src/IcarusII/Core/ConfirmationService.cs" Link="ConfirmationService.cs" />
+    <!-- 启动失败时只清理占端口的孤儿 sidecar：在 Windows 上用真实子进程验证，不碰其它监听者 -->
+    <Compile Include="../../mod/src/IcarusII/Core/SidecarOrphanCleaner.cs" Link="SidecarOrphanCleaner.cs" />
     <!-- A.14.7：快捷键组合的解析/格式化/字符判定刻意不依赖 UnityEngine -->
     <Compile Include="../../mod/src/IcarusII/Input/KeyChord.cs" Link="KeyChord.cs" />
     <!-- 目标面板的等级覆盖状态机不依赖 UnityEngine，恢复错了会改掉玩家的目标设置 -->

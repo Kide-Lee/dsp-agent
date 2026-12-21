@@ -2293,3 +2293,46 @@ manifest 格式：
 - mod 侧按主线程预算分帧序列化；sidecar 串行调用，缓存到 `%APPDATA%/icarus-ii/kb/`。
 - `game_export_text` 失败时 sidecar 保留结构化知识库（M3a），只记录 warn；
   `game_export_prototypes` 失败则知识库整体不可用，`kb_*` 返回 `kb_unavailable`。
+
+## 附录 C：共享 sidecar 多窗口（v1 可选扩展，2026-12-20）
+
+同一 Windows 用户、同一配置档可开多个游戏窗口，共用一个 sidecar（默认 `127.0.0.1:8765`、同一 data-dir）。协议版本仍为 1，以下全部是可选增量；旧端忽略未知 `type` 即可。
+
+### C.1 runtime.json 与 `/health`
+
+- `runtime.json` 新 sidecar 增 `"shared": true, "protocol": 1`；旧版无这两个字段。文件以同目录临时文件 + rename 原子发布；退出只删 pid 属于自己的那份。
+- `GET /health` 保留 `status/version/uptimeMs`，新增 `shared:true`、`pid`（与 runtime 一致）、`connections:{total,ready}`、`idleGraceMs:10000`。不含 token。
+- 多个窗口共用一个 token（仍只在 runtime.json 中，0600/本机用户私有）；鉴权与回环监听规则不变。
+
+### C.2 多连接语义
+
+- 每个 WebSocket 连接是一个独立 `Session`，各自拿到独立 PiAgent 上下文：`save.bind` 的存档、活动会话、focus、sandbox、blueprintTiers、capabilities/extensions 不覆盖其它窗口；它们共享同一 ConfigStore、同一份磁盘会话历史与全局并行上限 3。
+- 不同 conversationId 可跨窗口同时运行。同一 `(saveKey, conversationId)` 已有某连接的运行/排队时，另一连接的 `prompt` 立即得到 `error{code:"conversation_busy"}`，不进入队列、不覆盖前者；同一连接自身原有排队行为不变。
+- 各个 run 的流式正文、status、tool_call、confirm_request、ask、卡片只发发起连接；其它连接不会收到半截流或可误答的确认。
+
+### C.3 `config.state` 广播
+
+任一连接 `config.set` 成功落盘后：requester 仍收到带 `replyTo` 的回执；所有其它已 ready 连接也收到一份无 `replyTo` 的同样 `config.state`（沿用现有脱敏字段，不含明文 apiKey）。进行中的 run 按旧配置完成，全部空闲后重建下一轮会话。收到无 `replyTo` 的 config.state 的 mod 只更新配置状态/设置页，不再回发 config.set。
+
+### C.4 `workspace.changed`（sidecar → mod）
+
+同一存档的其它窗口写成功并完成原请求回执后，server 向其它已 ready 且 `boundSaveKey` 相同的连接发送：
+
+```json
+{
+  "saveKey": "d9792205973a31b8",
+  "conversationId": "conv_08c5750f80714f0f",
+  "scopes": ["history", "conversations", "activity"],
+  "reason": "reply",
+  "origin": "sess_0bf7cc1c19d3cf0c"
+}
+```
+
+- `scopes` 子集：`conversations | history | activity`；`conversationId` 无会话归属时省略。`reason` 为 `reply | created | updated | renamed | pinned | deleted | history-deleted | history-compaction-undone | compacted` 之一；`origin` 仅日志/去重。
+- 触发：conversation.created/updated/renamed/pinned/deleted、history.deleted、history.undo_compaction、context.compacted 的 `ok!==false`；以及任一轮 assistant `message{final:true}` 落盘后（其它窗口只收最终态失效，不重复收流式帧）。`conversation.activity` 仍以原类型转发给其它同存档连接以更新图标；不触发历史重取。
+- 接收方应合并短时间多次通知：空闲时重新向 sidecar 取快照（本 fork 的 mod 实现为重新发送一次 `save.bind`，返回 `save.bound` 的 conversations/history/activeConversationId）。不得把别的窗口的正文片段直接当本窗终稿；本窗口正在流式输出时延迟到 idle 再刷新，避免清屏/串流。若当前会话被删，按新快照选可用会话并提示。
+- 发送/配置广播帧的 `replyTo` 为省略/null；旧客户端收到未知 type 忽略，不导致断线；多窗口行为需要新 mod + 新 sidecar 同时部署。
+
+### C.5 生命周期
+
+首个窗口拉起 sidecar；其它窗口发现 `/health.shared===true` 后直接连接。正常退出不杀共享 sidecar；最后一个已认证连接断开后宽限 10 秒自退并删 runtime.json。启动后 30 秒没有任何已认证连接也自退。全部窗口被强杀时断 WS 触发同一宽限。`icarus-ii-sidecar.exe` 的 stderr 管道随 owner 关闭产生的 EPIPE 被忽略，不能把仍在服务其它窗口的 sidecar 带走。

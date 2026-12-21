@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using BepInEx;
+using BepInEx.Bootstrap;
 using IcarusII.Common.Json;
 using IcarusII.Common.Protocol;
 
@@ -105,6 +106,7 @@ namespace IcarusII.Game.Tools
         private static readonly Dictionary<string, AdapterStatus> Status =
             new Dictionary<string, AdapterStatus>(StringComparer.OrdinalIgnoreCase);
         private static bool _loaded;
+        private static int _loadedPluginCount = -1;
         private static int _version;
 
         /// <summary>适配器集合的版本；设置页用它感知 AI 新建/删除适配器。</summary>
@@ -114,13 +116,17 @@ namespace IcarusII.Game.Tools
         internal static void Reset()
         {
             _loaded = false;
+            _loadedPluginCount = -1;
             _version++;
         }
 
         internal static void EnsureLoaded()
         {
-            if (_loaded) return;
+            var pluginCount = Chainloader.PluginInfos.Count;
+            if (_loaded && _loadedPluginCount == pluginCount) return;
+            if (_loaded) _version++;
             _loaded = true;
+            _loadedPluginCount = pluginCount;
             ByGuid.Clear();
             ByToolName.Clear();
             ByToolPlugin.Clear();

@@ -181,6 +181,7 @@ namespace IcarusII.UI
             view.ApplyTexts(font);
             view.LoadQrTexture();
             view.WireActions();
+            view.EnsureToolsScrollbar();
             // 初始分区由 ModelSettingsTab 在接好 SectionChanged 之后调用 Show，
             // 否则首次进入「会话/工具」分区时不会触发数据加载。
             return view;
@@ -232,6 +233,18 @@ namespace IcarusII.UI
             CopyDiagnosticsButton = Bind<Button>(root, "content/pane-general/body/viewport/content/general-actions/copy-diagnostics-button", missing);
             CopyGroupButton = Bind<Button>(root, "content/pane-about/body/viewport/content/group-card/copy-row/copy-group-button", missing);
             PermissionStatus = Bind<Text>(root, "content/pane-general/body/viewport/content/section/head/permission-status", missing);
+            if (PermissionStatus != null)
+            {
+                // 2026-12-20：当前权限跟在「默认权限」标题左边，不再被弹性标题推到最右。
+                PermissionStatus.alignment = TextAnchor.MiddleLeft;
+                var head = PermissionStatus.transform.parent;
+                var title = head != null ? head.Find("label") : null;
+                var titleLayout = title != null ? title.GetComponent<LayoutElement>() : null;
+                if (titleLayout != null) titleLayout.flexibleWidth = 0f;
+                var statusLayout = PermissionStatus.GetComponent<LayoutElement>();
+                if (statusLayout != null) statusLayout.preferredWidth = 160f;
+                if (head != null) LayoutRebuilder.MarkLayoutForRebuild((RectTransform)head);
+            }
 
             var generalCard = "content/pane-general/body/viewport/content/section/version-card";
             VersionPlugin = Bind<Text>(root, generalCard + "/kv-plugin/plugin-value", missing);
@@ -336,6 +349,62 @@ namespace IcarusII.UI
             button.onClick.AddListener(() => Show(target));
         }
 
+        private void EnsureToolsScrollbar()
+        {
+            if (ToolsList == null) return;
+            // Create() 可能发生在设置页尚未激活时，GetComponentInParent 默认跳过 inactive 父级。
+            var scroll = ToolsList.parent != null && ToolsList.parent.parent != null
+                ? ToolsList.parent.parent.GetComponent<ScrollRect>()
+                : null;
+            if (scroll == null) scroll = ToolsList.GetComponentInParent<ScrollRect>(true);
+            if (scroll == null || scroll.transform.Find("tools-scrollbar") != null) return;
+            var viewport = scroll.viewport;
+            if (viewport != null) viewport.offsetMax = new Vector2(viewport.offsetMax.x - 14f, viewport.offsetMax.y);
+
+            var go = new GameObject("tools-scrollbar", typeof(RectTransform), typeof(Image), typeof(Scrollbar));
+            var rt = go.GetComponent<RectTransform>();
+            rt.SetParent(scroll.transform, false);
+            rt.anchorMin = new Vector2(1f, 0f);
+            rt.anchorMax = new Vector2(1f, 1f);
+            rt.pivot = new Vector2(1f, 0.5f);
+            rt.anchoredPosition = new Vector2(-2f, 0f);
+            rt.sizeDelta = new Vector2(10f, 0f);
+            var track = go.GetComponent<Image>();
+            track.color = new Color(0f, 0f, 0f, 0.22f);
+            track.raycastTarget = true;
+
+            var slideGo = new GameObject("sliding-area", typeof(RectTransform));
+            var slide = slideGo.GetComponent<RectTransform>();
+            slide.SetParent(rt, false);
+            slide.anchorMin = Vector2.zero;
+            slide.anchorMax = Vector2.one;
+            slide.offsetMin = new Vector2(2f, 2f);
+            slide.offsetMax = new Vector2(-2f, -2f);
+
+            var handleGo = new GameObject("handle", typeof(RectTransform), typeof(Image));
+            var handle = handleGo.GetComponent<RectTransform>();
+            handle.SetParent(slide, false);
+            handle.anchorMin = Vector2.zero;
+            handle.anchorMax = Vector2.one;
+            handle.offsetMin = Vector2.zero;
+            handle.offsetMax = Vector2.zero;
+            var handleImage = handleGo.GetComponent<Image>();
+            handleImage.color = new Color(1f, 1f, 1f, 0.35f);
+            handleImage.raycastTarget = true;
+
+            var bar = go.GetComponent<Scrollbar>();
+            bar.handleRect = handle;
+            bar.targetGraphic = handleImage;
+            bar.direction = Scrollbar.Direction.BottomToTop;
+            bar.transition = Selectable.Transition.None;
+            bar.size = 0.25f;
+            bar.value = 0f;
+            scroll.verticalScrollbar = bar;
+            scroll.verticalScrollbarVisibility = ScrollRect.ScrollbarVisibility.AutoHide;
+            scroll.verticalScrollbarSpacing = 2f;
+            scroll.vertical = true;
+        }
+
         private void WireActions()
         {
             if (PermissionReadonly != null)
@@ -378,6 +447,7 @@ namespace IcarusII.UI
             if (PermissionStatus != null)
             {
                 PermissionStatus.text = Strings.Get("permission.status", PermissionName(level));
+                PermissionStatus.color = PermissionColor(level);
             }
         }
 
@@ -390,14 +460,57 @@ namespace IcarusII.UI
             return Strings.Get("permission.level.limited");
         }
 
+        private static Color PermissionColor(string level)
+        {
+            if (string.Equals(level, Protocol.PermissionReadonly, StringComparison.OrdinalIgnoreCase))
+                return new Color(125f / 255f, 143f / 255f, 153f / 255f, 1f);
+            if (string.Equals(level, Protocol.PermissionTakeover, StringComparison.OrdinalIgnoreCase))
+                return new Color(255f / 255f, 150f / 255f, 94f / 255f, 1f);
+            return new Color(90f / 255f, 191f / 255f, 255f / 255f, 1f);
+        }
+
+        private static Color WithAlpha(Color color, float alpha)
+        {
+            return new Color(color.r, color.g, color.b, alpha);
+        }
+
         private static void TintPermission(Button card, string id, string current)
         {
             if (card == null) return;
             var on = string.Equals(id, current, StringComparison.OrdinalIgnoreCase);
-            if (card.targetGraphic != null) card.targetGraphic.color = on ? SelectedPermBg : Clear;
+            var color = PermissionColor(id);
+            if (card.targetGraphic != null) card.targetGraphic.color = on ? WithAlpha(color, 0.22f) : Clear;
             var dot = card.transform.Find("radio");
             var dotImage = dot != null ? dot.GetComponent<Image>() : null;
-            if (dotImage != null) dotImage.color = on ? Accent : IdleDot;
+            if (dotImage != null) dotImage.color = on ? color : new Color(1f, 1f, 1f, 0.28f);
+            var title = card.transform.Find("title");
+            var titleText = title != null ? title.GetComponent<Text>() : null;
+            if (titleText != null) titleText.color = color;
+            EnsurePermissionBar(card, color);
+        }
+
+        private static void EnsurePermissionBar(Button card, Color color)
+        {
+            var bar = card.transform.Find("permission-color-bar");
+            if (bar == null)
+            {
+                var go = new GameObject("permission-color-bar", typeof(RectTransform), typeof(Image));
+                var rt = go.GetComponent<RectTransform>();
+                rt.SetParent(card.transform, false);
+                rt.anchorMin = new Vector2(0f, 0f);
+                rt.anchorMax = new Vector2(0f, 1f);
+                rt.pivot = new Vector2(0f, 0.5f);
+                rt.anchoredPosition = Vector2.zero;
+                rt.sizeDelta = new Vector2(4f, 0f);
+                go.transform.SetAsFirstSibling();
+                bar = go.transform;
+            }
+            var barImage = bar.GetComponent<Image>();
+            if (barImage != null)
+            {
+                barImage.color = color;
+                barImage.raycastTarget = false;
+            }
         }
 
         private static void CopyText(string text)
@@ -475,9 +588,6 @@ namespace IcarusII.UI
             { "lucide", "https://lucide.dev/" },
             { "unityskills", "https://github.com/Unity-Technologies/skills" },
         };
-
-        private static readonly Color SelectedPermBg = new Color(0.353f, 0.749f, 1f, 0.18f);
-        private static readonly Color IdleDot = new Color(1f, 1f, 1f, 0.28f);
 
         /// <summary>切到某个分区：只切显隐与配色，不重建节点。</summary>
         public void Show(string id)

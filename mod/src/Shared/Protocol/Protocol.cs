@@ -132,6 +132,8 @@ namespace IcarusII.Common.Protocol
 
         /// <summary>sidecar → mod：会话状态图标（运行中 / 需要授权 / 已完成）。</summary>
         public const string ConversationActivity = "conversation.activity";
+        /// <summary>sidecar → mod：另一个窗口改了同存档的共享配置/历史，通知本窗口刷新。</summary>
+        public const string WorkspaceChanged = "workspace.changed";
 
         /// <summary>mod → sidecar：玩家重命名会话。</summary>
         public const string ConversationRename = "conversation.rename";

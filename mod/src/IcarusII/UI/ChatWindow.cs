@@ -103,6 +103,9 @@ namespace IcarusII.UI
         /// </summary>
         private float _canvasScale = 1f;
 
+        /// <summary>默认尺寸按屏幕高度等比放大；玩家自定义 Width/Height/FontScale 时保持 1 倍。</summary>
+        private bool _autoWindowScale;
+
         /// <summary>
         /// 界面来自 prefab（而不是代码构建）。
         ///
@@ -1086,6 +1089,9 @@ namespace IcarusII.UI
             _fontSize = Mathf.RoundToInt(baseSize * Mathf.Max(0.5f, config.FontScale));
             _maxLines = Mathf.Max(50, config.MaxTranscriptLines);
             _autoFocusInput = config.AutoFocusInput;
+            _autoWindowScale = Mathf.Approximately(config.PanelWidth, DefaultPanelWidth)
+                && Mathf.Approximately(config.PanelHeight, DefaultPanelHeight)
+                && Mathf.Approximately(config.FontScale, 1f);
             _sendChord = config.SendChord;
             _newlineChord = config.NewlineChord;
             _thinkingLevel = PluginConfig.IsValidThinkingLevel(config.ThinkingLevel)
@@ -1121,6 +1127,8 @@ namespace IcarusII.UI
             Plugin.Log.LogInfo($"[UI] 窗口来自 prefab（{WindowPrefab.Status}）");
 
             ApplyHostScaleAndLayer();
+            if (_autoWindowScale && Screen.height > 1080)
+                Plugin.Log.LogInfo($"[UI] 高分辨率默认窗口放大 ×{Mathf.Clamp(Screen.height / 1080f, 1f, 1.5f):0.##}（屏幕 {Screen.width}x{Screen.height}）");
             EnsureChatIndex();
             ApplySoftTextMaterials();
 
@@ -1218,13 +1226,14 @@ namespace IcarusII.UI
             if (_hostCanvas != null)
             {
                 _canvasScale = Mathf.Max(0.01f, _hostCanvas.scaleFactor);
-                _panel.localScale = new Vector3(1f / _canvasScale, 1f / _canvasScale, 1f);
+                var windowScale = _autoWindowScale ? Mathf.Clamp(Screen.height / 1080f, 1f, 1.5f) : 1f;
+                _panel.localScale = new Vector3(windowScale / _canvasScale, windowScale / _canvasScale, 1f);
                 SetLayerRecursively(_root.transform, _hostCanvas.gameObject.layer);
             }
             else
             {
                 _canvasScale = 1f;
-                _panel.localScale = Vector3.one;
+                _panel.localScale = Vector3.one * (_autoWindowScale ? Mathf.Clamp(Screen.height / 1080f, 1f, 1.5f) : 1f);
             }
         }
 
@@ -8151,6 +8160,18 @@ namespace IcarusII.UI
             {
                 Plugin.Log.LogError($"提交失败：{ex}");
             }
+        }
+
+        /// <summary>
+        /// 脚本提交一段文本，复用输入框的原生提交链路。
+        /// 不操作鼠标或剪贴板，返回是否已经进入 Submitted 事件。
+        /// </summary>
+        public bool SubmitTextFromScript(string text)
+        {
+            if (!IsOpen || _input == null || string.IsNullOrWhiteSpace(text)) return false;
+            _input.text = text;
+            SubmitPendingInput();
+            return true;
         }
 
         /// <summary>

@@ -16,6 +16,9 @@ namespace IcarusII.Core
         public string Token = string.Empty;
         public int Pid;
         public string Version = string.Empty;
+        /// <summary>新版共享 sidecar 的标志；旧版 runtime.json 无此字段（false）。</summary>
+        public bool Shared;
+        public int Protocol = 1;
 
         public const string FileName = "runtime.json";
 
@@ -49,6 +52,8 @@ namespace IcarusII.Core
                     Token = json["token"].AsString(""),
                     Pid = json["pid"].AsInt(0),
                     Version = json["version"].AsString(""),
+                    Shared = json["shared"].AsBool(false),
+                    Protocol = json["protocol"].AsInt(1),
                 };
 
                 if (loaded.Port <= 0 || loaded.Port > 65535)

@@ -96,6 +96,7 @@ import {
 import { UI_ASK_TOOL_NAME, UI_ASK_TOOL_NAME_ALIASES, UI_ASK_TIMEOUT_MS } from './tools/ask.js';
 import { GameLockManager, lockKeysForTool } from './tools/locks.js';
 import type { AgentEmitter, AgentRunner } from './agent.js';
+import type { RunRegistry } from './workspace.js';
 import type {
   LocalWriteConfirmRequest,
   ScriptConfirmRequest,
@@ -141,6 +142,16 @@ export interface SessionOptions {
   createSessionId?: () => string;
   /** 并行会话共享的游戏资源锁；缺省时每个 Session 自己一份。 */
   locks?: GameLockManager;
+  /** 单 sidecar 多窗口：跨连接同会话运行互斥；缺省时仅本连接可跑。 */
+  runRegistry?: RunRegistry;
+  /** 本连接发出的状态变化，供 server 决定是否广播给同存档的其它连接。 */
+  onOutgoing?: (
+    type: string,
+    payload: JsonObject | undefined,
+    boundSaveKey: string | null,
+  ) => void;
+  /** config.set 已落盘并应用；server 据此通知其它连接。 */
+  onConfigCommitted?: (view: ConfigView) => void;
 }
 
 /** token 比较使用定时安全比较，避免长度/前缀时间侧信道（design.md §9.1）。 */
@@ -414,6 +425,8 @@ export class Session {
 
   private promptCount = 0;
   private frameCount = 0;
+  /** server 代发的帧不再回流到 onOutgoing，避免广播回环。 */
+  private suppressOutgoing = false;
 
   constructor(socket: SocketLike, options: SessionOptions, onClosed: () => void = () => {}) {
     this.socket = socket;
@@ -473,6 +486,11 @@ export class Session {
 
   get isReady(): boolean {
     return this._state === 'ready';
+  }
+
+  /** 本连接当前绑定的存档（server 做同存档广播/隔离用）。 */
+  get currentSaveKey(): string | null {
+    return this.boundSaveKey;
   }
 
   get helloInfo(): JsonObject | null {
@@ -1148,6 +1166,7 @@ export class Session {
 
     // 配置变了：让 agent 丢弃旧会话（下一次 prompt 用新配置重建）。
     this.options.agent.onConfigChanged();
+    this.options.onConfigCommitted?.(view);
 
     this.sendEnvelope(
       buildEnvelope({
@@ -1773,6 +1792,13 @@ export class Session {
     conversationId: string | null,
   ): void {
     const emit = this.createEmitter(conversationId);
+    const runSaveKey = this.boundSaveKey;
+    if (conversationId && this.options.runRegistry &&
+        !this.options.runRegistry.tryAcquire(runSaveKey, conversationId, this.sessionId)) {
+      this.logger.info('同会话正在其它窗口运行，拒绝重复提交', { conversationId, promptId });
+      emit.error('conversation_busy', '该会话正在另一个窗口运行', promptId);
+      return;
+    }
     this.setConversationActivity(conversationId, 'running');
     void (async () => {
       try {
@@ -1792,6 +1818,10 @@ export class Session {
       } catch (err) {
         this.logger.error('agent 执行失败', errorFields(err));
         emit.error('internal', 'agent failed', promptId);
+      } finally {
+        if (conversationId) {
+          this.options.runRegistry?.release(runSaveKey, conversationId, this.sessionId);
+        }
       }
     })();
   }
@@ -2573,6 +2603,33 @@ export class Session {
 
   private sendEnvelope(env: JsonObject, cb?: (err?: Error) => void): void {
     this.sendRaw(serializeEnvelope(env), cb);
+    if (this.options.onOutgoing && !this.suppressOutgoing) {
+      const type = typeof env['type'] === 'string' ? env['type'] : '';
+      const payload = env['payload'];
+      try {
+        this.options.onOutgoing(
+          type,
+          payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? payload as JsonObject
+            : undefined,
+          this.boundSaveKey,
+        );
+      } catch (err) {
+        this.logger.warn('onOutgoing 回调失败', errorFields(err));
+      }
+    }
+  }
+
+  /** server 代发的、同存档其它连接触发的通知（config.state / workspace.changed）。 */
+  notifyFromServer(type: string, payload: JsonObject): void {
+    if (!this.isReady) return;
+    const old = this.suppressOutgoing;
+    this.suppressOutgoing = true;
+    try {
+      this.sendEnvelope(buildEnvelope({ type, payload }));
+    } finally {
+      this.suppressOutgoing = old;
+    }
   }
 
   private sendRaw(text: string, cb?: (err?: Error) => void): void {
