@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using HarmonyLib;
 using IcarusII.I18n;
 using IcarusII.Common.Json;
 using IcarusII.Common.Protocol;
 using IcarusII.Common.Transport;
 using IcarusII.Core;
+using NGPT;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
 namespace IcarusII.UI
@@ -20,8 +23,7 @@ namespace IcarusII.UI
     ///     点模型行把它设为当前模型；
     ///   * 修改先留在草稿里，点窗口右下角原生的「应用设置」才提交给 sidecar。
     ///
-    /// 注入机制没变：`UIOptionWindow` 的页签按钮/文字/内容根都是数组，
-    /// 运行时扩一位、克隆一套按钮和内容根即可，不动游戏 prefab。
+    /// 外部页签不写入原版数组：复用原版滑块和当前索引，单独控制自己的页面。
     ///
     /// 页面本体是 `Assets/IcarusII/SettingsPage.prefab`：这里只克隆内容根、
     /// 实例化 prefab、按节点名绑定控件，并往列表里克隆 prefab 自带的行模板。
@@ -51,12 +53,17 @@ namespace IcarusII.UI
         private static readonly Color KeyOkColor = new Color(0.45f, 0.90f, 0.55f, 1f);
         private static readonly Color KeyMissingColor = new Color(1f, 0.59f, 0.37f, 1f);
 
-        private static bool _installed;
-        private static bool _applyHooked;
-        private static UIOptionWindow _applyHookedWindow;
+        private static readonly Color InactiveTabColor = new Color(1f, 1f, 1f, 0.55f);
+        private static UIOptionWindow _window;
+        private static UIOptionWindow _failedWindow;
+        private static UIButton _tabButton;
+        private static Text _tabLabel;
+        private static Tweener _tabContent;
+        private static UIButton _applyButton;
         private static int _index = -1;
-        private static int _dspCoreIndex = -1;
-        private static PropertyInfo _dspCoreTabIndexProperty;
+        private static MethodInfo _clickTab;
+        private static MethodInfo _setTabIndex;
+        private static AccessTools.FieldRef<UIOptionWindow, int> _readTabIndex;
         private static SidecarClient _client;
         private static bool _refreshPending;
 
@@ -178,26 +185,23 @@ namespace IcarusII.UI
         private static int _watchTick;
 
         /// <summary>设置页是否正在捕获快捷键；HotkeyService 用它让位。</summary>
-        public static bool IsCapturingKey => _keysPage is not null && _keysPage.IsCapturing;
+        public static bool IsCapturingKey => IsSelected() && _keysPage is not null && _keysPage.IsCapturing;
 
         /// <summary>
         /// 每帧执行（设置窗口打开时才做事）：捕获快捷键、消费异步回执、刷新版本号。
-        /// 安装/补页签仍留给 30 帧一次的 Watch，避免每帧碰原生页签数组。
+        /// 安装/补页签仍留给 30 帧一次的 Watch。
         /// </summary>
         public static void Tick()
         {
             var view = _view;
             if (view is null || view.Root == null)
             {
-                if (view is not null) ResetPages();
+                if (view is not null) ReleaseTab();
                 return;
             }
 
-            var uiRoot = Game.GameRefs.UiRoot;
-            var window = uiRoot != null ? uiRoot.optionWindow : null;
-            if (window == null || !window.gameObject.activeInHierarchy) return;
-
-            RepairDspCoreTabIndex();
+            SyncTabPresentation();
+            if (_window == null || !_window.active || !_window.gameObject.activeInHierarchy) return;
 
             var catalogPayload = _toolCatalogPayload;
             if (catalogPayload is not null)
@@ -206,7 +210,7 @@ namespace IcarusII.UI
                 Plugin.Instance?.ApplyToolCatalogFromSettings(catalogPayload);
             }
 
-            _keysPage?.Tick();
+            if (IsSelected()) _keysPage?.Tick();
             _sessionsPage?.Tick();
             _toolsPage?.Tick();
             if (++_settingsFrame % 60 == 0)
@@ -218,6 +222,7 @@ namespace IcarusII.UI
 
         private static void OnSectionChanged(string id)
         {
+            if (id != SettingsPageView.SectionKeys) _keysPage?.CancelCapture();
             if (id == SettingsPageView.SectionGeneral) _view?.RefreshVersions();
             else if (id == SettingsPageView.SectionSessions) _sessionsPage?.EnsureLoaded();
             else if (id == SettingsPageView.SectionTools) _toolsPage?.EnsureLoaded();
@@ -271,256 +276,116 @@ namespace IcarusII.UI
                 return;
             }
 
-            try
-            {
-                Install(window);
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.LogWarning("[模型页] 打开时注入失败：" + ex.Message);
-                return;
-            }
-            if (_index >= 0) SwitchTo(window, _index);
-            // 聊天窗按钮的语义就是「去填密钥/换模型」，所以从它进来时落在模型分区；
-            // 从 Esc 菜单进来则留在 prefab 的默认分区（通用）。
+            Install(window);
+            if (!SwitchTo(window, _index)) return;
+            // 从聊天窗齿轮进入时直达模型分区；普通设置入口保留默认分区。
             _view?.Show(SettingsPageView.SectionModel);
         }
 
         private static void Install(UIOptionWindow window)
         {
-            // 设置窗口在加载过程中可能只创建了一半：数组还是 null。
-            // 这时直接跳过，等 Watch 下一次（或玩家重新打开）再注入。
-            if (window == null || window.tabButtons == null || window.tabButtons.Length == 0)
-                return;
+            if (window == null || window == _failedWindow || IsInjectionAlive(window)) return;
+            var count = window.tabButtons?.Length ?? 0;
+            if (count == 0 || window.tabTweeners == null || window.tabTweeners.Length < count) return;
+            var template = window.tabButtons[count - 1];
+            var sourcePage = window.tabTweeners[count - 1];
+            if (template == null || sourcePage == null) return;
 
-            // 幂等检查必须校验对象**还活着**：窗口重建后数组会回到原始长度，
-            // 而 tabIndex 仍指向我们那一格 → SetTabIndex 每帧越界抛 NRE。
-            if (_installed && IsInjectionAlive(window))
-            {
-                return;
-            }
-            _installed = false;
-            _index = -1;
-            _dspCoreIndex = -1;
-
-            // 备份原始数组：注入中途失败必须回滚，
-            // 否则会留下"数组多一位但对象是 null"的状态 → 每帧 NRE（踩过）。
-            var backupButtons = window.tabButtons;
-            var backupTexts = window.tabTexts;
-            var backupReverts = window.revertButtons;
-            Component madeBtn = null;
-            GameObject madeContent = null;
-            var tweenersFieldRef = typeof(UIOptionWindow).GetField("tabTweeners",
-                BindingFlags.Instance | BindingFlags.Public);
-            var backupTweeners = tweenersFieldRef != null ? tweenersFieldRef.GetValue(window) : null;
-
+            ReleaseTab();
             try
             {
-                var count = window.tabButtons.Length;
-                if (count == 0) { Plugin.Log.LogWarning("[模型页] 设置窗口没有任何页签，放弃注入。"); return; }
-
-                var srcBtn = window.tabButtons[count - 1];
-                var srcText = window.tabTexts != null && window.tabTexts.Length >= count ? window.tabTexts[count - 1] : null;
-                // tabTweeners 的元素类型（Tweener）不在 mod 引用的程序集里，
-                // 编译期看不到，所以整段用反射操作。
-                var tweenerField = typeof(UIOptionWindow).GetField("tabTweeners",
-                    BindingFlags.Instance | BindingFlags.Public);
-                var tweeners = tweenerField != null ? tweenerField.GetValue(window) as Array : null;
-                var srcGroup = tweeners != null && tweeners.Length >= count
-                    ? tweeners.GetValue(count - 1) as Component
-                    : null;
-                if (srcBtn == null || srcGroup == null)
-                {
-                    Plugin.Log.LogWarning("[模型页] 页签模板缺失，放弃注入。");
-                    return;
-                }
-
-                // 原生 `_OnUnregEvent` 会按 tabButtons.Length 去索引 revertButtons 且不判空，
-                // 所以模型页必须占一格。模型页**不提供**「恢复本页设置」——它会把其它
-                // 供应商的 key/地址一起删掉，语义太危险；这里只克隆一个隐藏占位按钮。
-                var revertTemplate = FindRevertTemplate(srcGroup.transform);
-
-                // 1) 按钮：克隆最后一个页签按钮，横移到下一格。
-                //
-                // 注意 x 的算法：原生按钮是 `20 + 160 * index`（第一个按钮左边留 20），
-                // 而滑块是 `160 * index`——滑块比按钮宽 160、按钮在列内居中 20。
-                // 所以新按钮 = 原按钮 x + 160，**不是** 160 * count（那样会少 20px，
-                // 页签标题看起来就相对滑块偏左一点，实机踩过）。
-                var btn = UnityEngine.Object.Instantiate(srcBtn, srcBtn.transform.parent);
-                madeBtn = btn;
-                var slotIndex = count;
-                var btnRt = btn.GetComponent<RectTransform>();
-                var srcRt = srcBtn.GetComponent<RectTransform>();
-                var step = TabWidth;
-                if (count >= 2 && window.tabButtons[count - 2] != null)
-                {
-                    var prevRt = window.tabButtons[count - 2].GetComponent<RectTransform>();
-                    if (prevRt != null && srcRt != null)
-                    {
-                        var nativeStep = srcRt.anchoredPosition.x - prevRt.anchoredPosition.x;
-                        if (Mathf.Abs(nativeStep) > 1f) step = nativeStep;
-                    }
-                }
-                if (btnRt != null && srcRt != null)
-                {
-                    var candidate = new Vector2(srcRt.anchoredPosition.x + step, srcRt.anchoredPosition.y);
-                    for (var guard = 0; guard < 64 && IsTabSlotOccupied(srcBtn.transform.parent, candidate, step, btn.gameObject); guard++)
-                    {
-                        candidate.x += step;
-                        slotIndex++;
-                    }
-                    btnRt.anchoredPosition = candidate;
-                    btn.name = "tab-model-" + slotIndex;
-                    Plugin.Log.LogInfo(
-                        $"[模型页] 页签按钮位置：模板 x={srcRt.anchoredPosition.x:0.#},y={srcRt.anchoredPosition.y:0.#}、" +
-                        $"间距 {step:0.#} → 新按钮 x={btnRt.anchoredPosition.x:0.#}（槽位 {slotIndex}，滑块 x={TabWidth * slotIndex:0.#}）");
-                    if (slotIndex != count)
-                    {
-                        Plugin.Log.LogInfo(
-                            $"[模型页] 候选位置 x={candidate.x - step * (slotIndex - count):0.#} 已被其他页签占用，" +
-                            $"向右避让到 x={candidate.x:0.#}（索引 {slotIndex}）");
-                    }
-                    var dspCoreTab = srcBtn.transform.parent.Find("dspcore-option-tab");
-                    var dspCoreRt = dspCoreTab != null ? dspCoreTab.GetComponent<RectTransform>() : null;
-                    if (dspCoreRt != null)
-                    {
-                        var dspCoreIndex = count - 1 + Mathf.RoundToInt((dspCoreRt.anchoredPosition.x - srcRt.anchoredPosition.x) / step);
-                        if (dspCoreIndex >= 0 && dspCoreIndex < slotIndex) _dspCoreIndex = dspCoreIndex;
-                    }
-                }
-
-                // 2) 文字：原生 tabTexts[i] 就是 tabButtons[i] 的子物体（铺满按钮、居中），
-                // 所以克隆按钮会连文字一起拿到。如果哪天游戏改成独立节点，就克隆原生文字。
-                Text label = btn.GetComponentInChildren<Text>(true);
-                if (label == null && srcText != null)
-                {
-                    var textClone = UnityEngine.Object.Instantiate(srcText, btn.transform, false);
-                    label = textClone;
-                    var lrt = label.transform as RectTransform;
-                    var srt = srcText.transform as RectTransform;
-                    if (lrt != null && srt != null)
-                    {
-                        lrt.anchorMin = srt.anchorMin;
-                        lrt.anchorMax = srt.anchorMax;
-                        lrt.pivot = srt.pivot;
-                        lrt.anchoredPosition = srt.anchoredPosition;
-                        lrt.sizeDelta = srt.sizeDelta;
-                    }
-                }
-                if (label != null)
-                {
-                    label.text = Strings.Get("settings.tab.title");
-                    Plugin.Log.LogInfo(
-                        $"[模型页] 页签文字对象 = {label.name}（parent={label.transform.parent?.name}、" +
-                        $"是按钮子物体={label.transform.IsChildOf(btn.transform)}）");
-                }
-                else
-                {
-                    // 没有文字对象就别扩数组：否则 IsInjectionAlive 永远为 false，
-                    // Watch 会每 30 帧重复注入，数组无限增长。
-                    throw new InvalidOperationException("克隆的页签按钮里找不到 Text，放弃注入。");
-                }
-
-                // 3) 内容根：克隆最后一个页签的内容组，清空子物体，保留 Tweener
-                var content = UnityEngine.Object.Instantiate(srcGroup.gameObject, srcGroup.transform.parent);
-                madeContent = content;
-                content.name = "model-tab-content";
-                for (var i = content.transform.childCount - 1; i >= 0; i--)
-                {
-                    UnityEngine.Object.Destroy(content.transform.GetChild(i).gameObject);
-                }
-                var tweenerType = tweeners.GetType().GetElementType();
-                var tweener = content.GetComponent(tweenerType);
-                content.SetActive(false);
-
-                // 4) 数组按实际槽位补齐：跳过的槽位也要有对象，原生 SetTabIndex 才不会越界。
-                var next = slotIndex + 1;
-                Array.Resize(ref window.tabButtons, next);
-                Array.Resize(ref window.tabTexts, next);
-                var nextTweeners = Array.CreateInstance(tweenerType, next);
-                Array.Copy(tweeners, nextTweeners, tweeners.Length);
-                for (var i = count; i < next; i++)
-                {
-                    window.tabButtons[i] = btn;
-                    window.tabTexts[i] = label;
-                    nextTweeners.SetValue(tweener, i);
-                }
-                tweenerField.SetValue(window, nextTweeners);
-
-                // 4.5) 兜底再写一次文字：克隆来的按钮可能自带一份 Text，
-                // 上面那条路若拿到的是别的 Text，页签就会显示成"杂项"（踩过）。
-                if (window.tabTexts != null && window.tabTexts.Length > slotIndex && window.tabTexts[slotIndex] != null)
-                {
-                    window.tabTexts[slotIndex].text = Strings.Get("tab.title");
-                    Plugin.Log.LogInfo("[模型页] 页签文字 = " + window.tabTexts[slotIndex].text);
-                }
-                else
-                {
-                    Plugin.Log.LogWarning("[模型页] 页签文字对象为空，页签会显示成模板文字。");
-                }
-
-                // 4.6) 克隆来的 `tab-text` 上挂着游戏的 `Localizer`（`OnEnable` 里
-                // `Refresh()` 把文字改回 stringKey 的译文）。设置窗口是 SetActive 开关的，
-                // 每次重新打开都会 OnEnable → 页签标题被改回模板那一页（例如「按键」）。
-                // 我们的页签不参与本地化表，摘掉即可；位置/尺寸在克隆时已经照抄。
-                StripLocalizers(window.tabTexts[slotIndex] != null ? window.tabTexts[slotIndex].transform : null);
-
-                // 5) 点我们的页签 → 走游戏自己的 SetTabIndex（私有，反射调用）
-                var target = slotIndex;
-                btn.onClick += _ => SwitchTo(window, target);
-
-                var revertSlot = BuildPage(content.transform, window, revertTemplate);
-
-                // revertButtons 与 tabButtons 必须等长：原生 _OnUnregEvent 会
-                // 用 tabButtons.Length 索引 revertButtons，少一格就会 IndexOutOfRange。
-                // 模型页这一格放的是**隐藏**的占位按钮，不显示也不响应点击。
-                if (window.revertButtons != null)
-                {
-                    if (window.revertButtons.Length < next)
-                        Array.Resize(ref window.revertButtons, next);
-                    for (var i = count; i < next; i++) window.revertButtons[i] = revertSlot;
-                }
-
-                _index = slotIndex;
-                _installed = true;
-                Plugin.Log.LogInfo($"[模型页] 已注入设置页签，索引 {_index}（原有 {count} 个）。");
+                ResolveTabController();
+                var (index, position) = FindTabSlot((RectTransform)template.transform, count);
+                CreateTabButton(window, template, index, position);
+                _tabContent = UnityEngine.Object.Instantiate(sourcePage, sourcePage.transform.parent);
+                _tabContent.name = "model-tab-content";
+                _tabContent.gameObject.SetActive(false);
+                for (var i = _tabContent.transform.childCount - 1; i >= 0; i--)
+                    DestroyTabObject(_tabContent.transform.GetChild(i));
+                BuildPage(_tabContent.transform, window);
+                HookApplyButton(window);
+                _window = window;
+                _index = index;
+                Plugin.Log.LogInfo($"[模型页] 已注入独立设置页签，索引 {_index}，保留现有 {count} 个原版数组槽位。");
             }
             catch (Exception ex)
             {
-                // 回滚到原状：宁可没有"模型"页，也不能让设置窗口每帧报错
-                try
-                {
-                    window.tabButtons = backupButtons;
-                    window.tabTexts = backupTexts;
-                    window.revertButtons = backupReverts;
-                    if (tweenersFieldRef != null && backupTweeners != null)
-                        tweenersFieldRef.SetValue(window, backupTweeners);
-                    if (madeBtn != null) UnityEngine.Object.Destroy(madeBtn.gameObject);
-                    if (madeContent != null) UnityEngine.Object.Destroy(madeContent);
-                }
-                catch { /* 回滚本身失败就没辙了 */ }
-
-                _installed = false;
-                _index = -1;
-                _dspCoreIndex = -1;
+                ReleaseTab();
+                _failedWindow = window;
                 Plugin.Log.LogWarning("[模型页] 注入失败（已回滚，设置窗口不受影响）：" + ex);
             }
         }
 
-        /// <summary>在原生页签内容根里找「恢复本页设置」按钮，仅作为隐藏占位槽的克隆模板。</summary>
-        private static Transform FindRevertTemplate(Transform contentRoot)        {
-            if (contentRoot == null) return null;
+        private static void ResolveTabController()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            _clickTab ??= typeof(UIOptionWindow).GetMethod("OnTabButtonClick", flags, null, new[] { typeof(int) }, null);
+            _setTabIndex ??= typeof(UIOptionWindow).GetMethod("SetTabIndex", flags, null, new[] { typeof(int), typeof(bool) }, null);
+            if (_clickTab == null || _setTabIndex == null)
+                throw new MissingMethodException("找不到原生设置页签切换方法。");
+            _readTabIndex ??= AccessTools.FieldRefAccess<UIOptionWindow, int>("tabIndex");
+        }
 
-            var direct = contentRoot.Find("revert-button");
-            if (direct != null) return direct;
-
-            // 名字若被本地化/改版，退化为按前缀找
-            for (var i = 0; i < contentRoot.childCount; i++)
+        private static (int Index, Vector2 Position) FindTabSlot(RectTransform template, int firstIndex)
+        {
+            // 滑块按 160 * index 移动；按钮沿用原版模板相对滑块的偏移。
+            var candidate = template.anchoredPosition;
+            for (var index = firstIndex; index < firstIndex + 64; index++)
             {
-                var child = contentRoot.GetChild(i);
-                if (child.name.StartsWith("revert-button", StringComparison.Ordinal)) return child;
+                candidate.x += TabWidth;
+                if (!IsTabSlotOccupied(template.parent, candidate)) return (index, candidate);
             }
-            return null;
+            throw new InvalidOperationException("原生设置栏没有可用的外部页签槽位。");
+        }
+
+        private static void CreateTabButton(UIOptionWindow window, UIButton template, int index, Vector2 position)
+        {
+            _tabButton = UnityEngine.Object.Instantiate(template, template.transform.parent);
+            _tabButton.name = "tab-model-" + index;
+            _tabButton.data = index;
+            if (_tabButton.button != null) _tabButton.button.onClick = new Button.ButtonClickedEvent();
+            ((RectTransform)_tabButton.transform).anchoredPosition = position;
+            _tabLabel = _tabButton.GetComponentInChildren<Text>(true);
+            if (_tabLabel == null && window.tabTexts != null && window.tabTexts.Length >= window.tabButtons.Length)
+            {
+                var originalLabel = window.tabTexts[window.tabButtons.Length - 1];
+                if (originalLabel != null)
+                    _tabLabel = UnityEngine.Object.Instantiate(originalLabel, _tabButton.transform, false);
+            }
+            if (_tabLabel == null) throw new InvalidOperationException("克隆的页签按钮里找不到 Text。");
+            StripLocalizers(_tabLabel.transform);
+            _tabLabel.text = Strings.Get("tab.title");
+            _tabLabel.color = InactiveTabColor;
+            _tabButton.highlighted = false;
+            _tabButton.onClick += _ => SwitchTo(window, index);
+        }
+
+        internal static void ReleaseTab(bool restoreVanilla = false)
+        {
+            if (restoreVanilla && IsSelected())
+            {
+                try { _setTabIndex.Invoke(_window, new object[] { 0, true }); }
+                catch (Exception ex) { Plugin.Log.LogWarning($"[模型页] 恢复原版页签失败：{ex.Message}"); }
+            }
+            EndTabInput();
+            if (_applyButton != null) _applyButton.onClick -= OnApplyClicked;
+            _applyButton = null;
+            DestroyTabObject(_tabButton);
+            DestroyTabObject(_tabContent);
+            _tabButton = null;
+            _tabLabel = null;
+            _tabContent = null;
+            _window = null;
+            _index = -1;
+            _view = null;
+            ResetPages();
+        }
+
+        private static void DestroyTabObject(Component component)
+        {
+            if (component == null) return;
+            component.gameObject.SetActive(false);
+            UnityEngine.Object.Destroy(component.gameObject);
         }
 
         /// <summary>
@@ -542,6 +407,7 @@ namespace IcarusII.UI
                     var component = components[i];
                     if (component == null) continue;
                     if (component.GetType().Name != "Localizer") continue;
+                    if (component is Behaviour behaviour) behaviour.enabled = false;
                     UnityEngine.Object.Destroy(component);
                 }
             }
@@ -554,93 +420,86 @@ namespace IcarusII.UI
         /// <summary>我们注入的那一格是否还在（窗口可能被重建/销毁过）。</summary>
         private static bool IsInjectionAlive(UIOptionWindow window)
         {
-            if (window == null || _index < 0) return false;
-
-            var buttons = window.tabButtons;
-            var texts = window.tabTexts;
-            if (buttons == null || buttons.Length <= _index || buttons[_index] == null) return false;
-            if (texts == null || texts.Length <= _index || texts[_index] == null) return false;
-
-            var field = typeof(UIOptionWindow).GetField("tabTweeners",
-                BindingFlags.Instance | BindingFlags.Public);
-            var tweeners = field != null ? field.GetValue(window) as Array : null;
-            if (tweeners == null || tweeners.Length <= _index) return false;
-            return tweeners.GetValue(_index) != null;
+            return window != null && window == _window && _index >= 0 && _tabButton != null
+                && _tabLabel != null && _tabContent != null && _view?.Root != null;
         }
 
-        private static bool IsTabSlotOccupied(Transform parent, Vector2 candidate, float step, GameObject self)
+        private static bool IsTabSlotOccupied(Transform parent, Vector2 candidate)
         {
             if (parent == null) return false;
-            var spacing = Mathf.Abs(step);
             for (var i = 0; i < parent.childCount; i++)
             {
                 var child = parent.GetChild(i);
-                if (child == null || child.gameObject == self) continue;
+                if (child == null || (!child.gameObject.activeSelf && child.name.StartsWith("tab-model-", StringComparison.Ordinal))) continue;
                 var button = child.GetComponent<UIButton>();
                 if (button == null) button = child.GetComponentInChildren<UIButton>(true);
                 if (button == null) continue;
                 var rt = button.transform as RectTransform;
                 if (rt == null) continue;
                 if (Mathf.Abs(rt.anchoredPosition.y - candidate.y) > 12f) continue;
-                if (Mathf.Abs(rt.anchoredPosition.x - candidate.x) < spacing - 0.5f) return true;
+                if (Mathf.Abs(rt.anchoredPosition.x - candidate.x) < TabWidth - 0.5f) return true;
             }
             return false;
         }
 
-        /// <summary>
-        /// DSPCore 的 OnTabButtonClick postfix 会隐藏自己的页面；直接调用 SetTabIndex 会绕过它。
-        /// 走原生点击处理路径，同时把扩展数组后 DSPCore 重算错的 TabIndex 校正回它的实际槽位。
-        /// </summary>
-        private static void RepairDspCoreTabIndex()
+        private static bool IsSelected()
         {
-            if (_dspCoreIndex < 0) return;
-            try
+            return _window != null && _window.active && _window.gameObject.activeInHierarchy
+                && _index >= (_window.tabButtons?.Length ?? int.MaxValue) && _readTabIndex(_window) == _index;
+        }
+
+        internal static void SyncTabPresentation()
+        {
+            if (_tabContent == null || _tabLabel == null || _tabButton == null) return;
+            var selected = IsSelected();
+            if (_tabContent.gameObject.activeSelf == selected) return;
+            _tabButton.highlighted = selected;
+            _tabLabel.color = selected ? Color.white : InactiveTabColor;
+            if (selected)
             {
-                if (_dspCoreTabIndexProperty == null)
-                {
-                    var dspCoreType = HarmonyLib.AccessTools.TypeByName("DSPCore.OptionPageRuntime");
-                    if (dspCoreType == null) return;
-                    _dspCoreTabIndexProperty = dspCoreType.GetProperty("TabIndex",
-                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                    if (_dspCoreTabIndexProperty == null) return;
-                }
-                var current = _dspCoreTabIndexProperty.GetValue(null);
-                if (current is int currentIndex && currentIndex == _dspCoreIndex) return;
-                _dspCoreTabIndexProperty.SetValue(null, _dspCoreIndex);
-                Plugin.Log.LogInfo(
-                    $"[模型页] 已校正 DSPCore 的自定义页签索引为 {_dspCoreIndex}（数组扩展后重新打开设置时保持滑块对齐）。");
+                _tabContent.gameObject.SetActive(true);
+                _tabContent.Play0To1();
             }
-            catch (Exception ex)
+            else
             {
-                _dspCoreIndex = -1;
-                _dspCoreTabIndexProperty = null;
-                Plugin.Log.LogWarning("[模型页] 校正 DSPCore 页签索引失败：" + ex.Message);
+                EndTabInput();
+                _tabContent.normalizedTime = 0f;
+                _tabContent.gameObject.SetActive(false);
             }
         }
 
-        private static void SwitchTo(UIOptionWindow window, int index)
+        private static void EndTabInput()
         {
+            _keysPage?.CancelCapture();
+            _sessionsPage?.CancelRename();
+            if (_tabContent == null) return;
+            var events = EventSystem.current;
+            var selected = events != null ? events.currentSelectedGameObject : null;
+            if (selected != null && selected.transform.IsChildOf(_tabContent.transform))
+                events.SetSelectedGameObject(null);
+        }
+
+        private static bool SwitchTo(UIOptionWindow window, int index)
+        {
+            if (!IsInjectionAlive(window) || !window.active || index < (window.tabButtons?.Length ?? int.MaxValue)) return false;
             try
             {
-                // DSPCore 的 OnTabButtonClick postfix 会隐藏自己的页面；直接调用 SetTabIndex 会绕过它。
-                var click = typeof(UIOptionWindow).GetMethod("OnTabButtonClick",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                click?.Invoke(window, new object[] { index });
-                var m = typeof(UIOptionWindow).GetMethod("SetTabIndex",
-                    BindingFlags.Instance | BindingFlags.NonPublic);
-                m?.Invoke(window, new object[] { index, true });
-                RepairDspCoreTabIndex();
+                // 保留原版点击的退场回调，并由游戏逐帧推动页签滑块。
+                _clickTab.Invoke(window, new object[] { index });
+                SyncTabPresentation();
                 RefreshFromConfig();
+                return IsSelected();
             }
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning("[模型页] 切页签失败：" + ex.Message);
+                return false;
             }
         }
 
         // ---------------------------------------------------------------- 页面
 
-        private static UIButton BuildPage(Transform root, UIOptionWindow window, Transform revertTemplate)
+        private static void BuildPage(Transform root, UIOptionWindow window)
         {
             _font = FontProvider.Resolve();
 
@@ -709,12 +568,8 @@ namespace IcarusII.UI
             _presetCombo = CreatePresetCombo(window, view.PresetHost);
             EnsureProviderCatalog();
 
-            var revertSlot = CreateHiddenRevertSlot(root, revertTemplate);
-            HookApplyButton(window);
-
             RefreshFromConfig(force: true);
             LogTextDiagnostics("密钥输入框", _apiKeyField != null ? _apiKeyField.textComponent : null);
-            return revertSlot;
         }
 
         /// <summary>克隆原生设置页的下拉框，用于「预设供应商」。</summary>
@@ -1445,70 +1300,12 @@ namespace IcarusII.UI
         /// </summary>
         private static void HookApplyButton(UIOptionWindow window)
         {
-            // 窗口会被场景切换重建：只认"已经挂过的那个窗口实例"，
-            // 不能只用一个 bool（否则新窗口的 applyButton 永远挂不上）。
-            if (_applyHooked && _applyHookedWindow == window) return;
-
-            try
-            {
-                var field = typeof(UIOptionWindow).GetField("applyButton",
-                    BindingFlags.Instance | BindingFlags.Public);
-                var apply = field != null ? field.GetValue(window) as UIButton : null;
-                if (apply == null)
-                {
-                    Plugin.Log.LogWarning("[模型页] 找不到 applyButton，配置将无法保存。");
-                    return;
-                }
-
-                apply.onClick += _ => Save();
-                _applyHooked = true;
-                _applyHookedWindow = window;
-                Plugin.Log.LogInfo("[模型页] 已把配置保存挂到「应用设置」上。");
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.LogWarning("[模型页] 挂接 applyButton 失败：" + ex.Message);
-            }
+            _applyButton = window.applyButton;
+            if (_applyButton == null) throw new InvalidOperationException("找不到原生「应用设置」按钮。");
+            _applyButton.onClick += OnApplyClicked;
         }
 
-        /// <summary>
-        /// 给 `revertButtons` 数组占一个**隐藏**的槽位。
-        ///
-        /// 原生 `UIOptionWindow._OnUnregEvent` 会遍历 `tabButtons.Length` 并直接访问
-        /// `revertButtons[i].onClick`，不判空；数组少一格或该格为 null 都会让设置窗口
-        /// 在关闭时抛 NRE。所以这里只克隆一个不可见、不可点的按钮占位，不挂任何逻辑。
-        /// </summary>
-        private static UIButton CreateHiddenRevertSlot(Transform root, Transform template)
-        {
-            if (template == null)
-            {
-                // 模板缺失也必须给出一个真实对象：原生 _OnUnregEvent 不判空。
-                Plugin.Log.LogWarning("[模型页] 原生页签里没有 revert-button，用空 UIButton 占位。");
-                var holder = new GameObject("revert-slot-hidden", typeof(RectTransform));
-                holder.transform.SetParent(root, false);
-                holder.SetActive(false);
-                return holder.AddComponent<UIButton>();
-            }
-
-            var clone = UnityEngine.Object.Instantiate(template, root, false);
-            clone.name = "revert-slot-hidden";
-
-            // 原生页面是手工摆的；这里挂在 VLG 下，必须让布局组跳过它，
-            // 否则会被当成正文的一行。反正不可见，只保留 ignoreLayout 防御。
-            var le = clone.GetComponent<LayoutElement>();
-            if (le == null) le = clone.gameObject.AddComponent<LayoutElement>();
-            le.ignoreLayout = true;
-
-            var button = clone.GetComponent<UIButton>();
-            if (button != null && button.button != null)
-            {
-                // 原生 _OnRegEvent 仍会往这个槽位上挂 OnRevertButtonClick；
-                // 但对象是 inactive + 不可交互，玩家点不到，也不会触发模型页逻辑。
-                button.button.interactable = false;
-            }
-            clone.gameObject.SetActive(false);
-            return button;
-        }
+        private static void OnApplyClicked(int _) => Save();
 
         // ---------------------------------------------------------------- 数据
 

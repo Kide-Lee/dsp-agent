@@ -340,6 +340,7 @@ namespace IcarusII
         /// </summary>
         private void LateUpdate()
         {
+            UI.ModelSettingsTab.SyncTabPresentation();
             if (_uiInitialized && _chat.WantsInputSuppressed)
                 GameRefs.SetTextInputActive(true);
         }
@@ -352,6 +353,7 @@ namespace IcarusII
             try { _advisor?.DismissAll(); } catch { /* ignore */ }
             try { IcarusII.Game.GoalPanelOverride.Unpatch(); } catch { /* ignore */ }
             try { AgentMenuButton.Reset(); } catch (Exception ex) { Log?.LogWarning($"清理 Game Menu 入口失败：{ex.Message}"); }
+            try { UI.ModelSettingsTab.ReleaseTab(restoreVanilla: true); } catch (Exception ex) { Log?.LogWarning($"清理模型页失败：{ex.Message}"); }
             try { _chat?.Destroy(); } catch (Exception ex) { Log?.LogWarning($"清理 UI 失败：{ex.Message}"); }
             try { _tools?.CancelAll("插件卸载"); } catch { /* ignore */ }
             SidecarClient client;
