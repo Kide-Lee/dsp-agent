@@ -484,9 +484,8 @@ namespace IcarusII.UI
             if (!IsInjectionAlive(window) || !window.active || index < (window.tabButtons?.Length ?? int.MaxValue)) return false;
             try
             {
-                // 走原版点击路径，给其它页签机会退场；只调用 SetTabIndex 会绕过 DSPCore 的后置处理。
+                // 保留原版点击的退场回调，并由游戏逐帧推动页签滑块。
                 _clickTab.Invoke(window, new object[] { index });
-                _setTabIndex.Invoke(window, new object[] { index, true });
                 SyncTabPresentation();
                 RefreshFromConfig();
                 return IsSelected();
