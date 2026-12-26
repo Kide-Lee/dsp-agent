@@ -149,11 +149,15 @@ namespace IcarusII.UI
         // ---- 「获取可用模型」弹层 ----
         private static RectTransform _catalogPopup;
         private static RectTransform _catalogList;
+        private static ScrollRect _catalogScroll;
         private static Text _catalogTitle;
         private static Text _catalogHint;
         private static Button _catalogButton;
         private static Text _catalogButtonLabel;
         private static readonly List<ModelInfo> _catalogModels = new List<ModelInfo>();
+        private static readonly List<(RectTransform Row, CanvasGroup Visibility)> CatalogRows = new List<(RectTransform, CanvasGroup)>();
+        private static readonly Vector3[] CatalogRowCorners = new Vector3[4];
+        private const float CatalogClipTolerance = 0.02f;
         private static string _catalogProviderId = string.Empty;
         private static volatile string _catalogRequestId;
         private static volatile ModelCatalogResult _catalogResult;
@@ -230,6 +234,9 @@ namespace IcarusII.UI
 
         private static void ResetPages()
         {
+            if (_catalogScroll != null) _catalogScroll.onValueChanged.RemoveListener(OnCatalogScroll);
+            _catalogScroll = null;
+            CatalogRows.Clear();
             _keysPage = null;
             _sessionsPage = null;
             _toolsPage = null;
@@ -543,6 +550,8 @@ namespace IcarusII.UI
             _testKeyButtonLabel = view.TestKeyLabel;
             _catalogPopup = view.CatalogPopup;
             _catalogList = view.CatalogList;
+            var catalogScroll = _catalogList.GetComponentInParent<ScrollRect>(includeInactive: true);
+            _catalogScroll = catalogScroll != null && catalogScroll.content == _catalogList ? catalogScroll : null;
             _catalogTitle = view.CatalogTitle;
             _catalogHint = view.CatalogHint;
             _catalogButton = view.CatalogButton;
@@ -557,6 +566,12 @@ namespace IcarusII.UI
             _baseUrlField.onValueChanged.AddListener(OnBaseUrlChanged);
             _testKeyButton.onClick.AddListener(OnTestKey);
             _catalogButton.onClick.AddListener(OnFetchModels);
+            if (_catalogScroll != null)
+            {
+                _catalogScroll.onValueChanged.AddListener(OnCatalogScroll);
+                if (_catalogScroll.verticalScrollbar != null && _catalogRowTemplate.GetComponent<CanvasGroup>() != null)
+                    Plugin.Log.LogInfo("[模型页] 可用模型弹窗已绑定竖向滚动条与行裁切。");
+            }
             view.AddProviderButton.onClick.AddListener(OnAddProvider);
             view.AddModelButton.onClick.AddListener(OnAddModel);
             view.DeleteProviderButton.onClick.AddListener(OnDeleteProvider);
@@ -1168,9 +1183,11 @@ namespace IcarusII.UI
 
             if (!string.IsNullOrEmpty(result.Error))
             {
+                CatalogRows.Clear();
                 ClearChildren(_catalogList);
                 _catalogHint.text = result.Error;
                 _catalogHint.color = HintWarnColor;
+                RestoreCatalogScroll(1f);
                 return;
             }
 
@@ -1181,15 +1198,18 @@ namespace IcarusII.UI
             RebuildCatalogRows();
         }
 
-        private static void RebuildCatalogRows()
+        private static void RebuildCatalogRows(bool keepScroll = false)
         {
             if (_catalogList == null) return;
+            var position = keepScroll && _catalogScroll != null ? _catalogScroll.verticalNormalizedPosition : 1f;
+            CatalogRows.Clear();
             ClearChildren(_catalogList);
             var draft = _providers.Find((p) => p.Id == _catalogProviderId) ?? SelectedDraft;
 
             if (_catalogModels.Count == 0)
             {
                 EmptyRow(_catalogList, "model.catalog.empty");
+                RestoreCatalogScroll(position);
                 return;
             }
 
@@ -1197,7 +1217,9 @@ namespace IcarusII.UI
             {
                 var item = model;
                 var row = InstantiateRow(_catalogRowTemplate, _catalogList, "catalog-row");
-                if (row == null) return;
+                if (row == null) break;
+                var visibility = row.GetComponent<CanvasGroup>();
+                if (visibility != null) CatalogRows.Add((row, visibility));
 
                 var label = row.Find("label").GetComponent<Text>();
                 label.text = string.IsNullOrEmpty(item.Name) || item.Name == item.Id
@@ -1217,6 +1239,36 @@ namespace IcarusII.UI
                     addButton.GetComponent<Button>().onClick.AddListener(() => AddCatalogModel(item));
                 }
             }
+            RestoreCatalogScroll(position);
+        }
+
+        private static void RestoreCatalogScroll(float position)
+        {
+            if (_catalogScroll == null || _catalogScroll.viewport == null) return;
+            Canvas.ForceUpdateCanvases();
+            _catalogScroll.StopMovement();
+            _catalogScroll.verticalNormalizedPosition = Mathf.Clamp01(position);
+            OnCatalogScroll(Vector2.zero);
+        }
+
+        private static void OnCatalogScroll(Vector2 _)
+        {
+            var viewport = _catalogScroll != null ? _catalogScroll.viewport : null;
+            if (viewport == null) return;
+            var visibleRect = viewport.rect;
+            // 游戏文字材质在该弹窗里会越过遮罩，所以把越界动态行整行隐藏，保留它的布局高度。
+            foreach (var (row, visibility) in CatalogRows)
+            {
+                if (row == null || visibility == null) continue;
+                row.GetWorldCorners(CatalogRowCorners);
+                var bottom = viewport.InverseTransformPoint(CatalogRowCorners[0]).y;
+                var top = viewport.InverseTransformPoint(CatalogRowCorners[1]).y;
+                var visible = bottom >= visibleRect.yMin - CatalogClipTolerance && top <= visibleRect.yMax + CatalogClipTolerance;
+                if (visibility.blocksRaycasts == visible) continue;
+                visibility.alpha = visible ? 1f : 0f;
+                visibility.blocksRaycasts = visible;
+                visibility.interactable = visible;
+            }
         }
 
         private static void AddCatalogModel(ModelInfo model)
@@ -1230,7 +1282,7 @@ namespace IcarusII.UI
             _dirty = true;
             RebuildProviderList();
             if (SelectedDraft != null && SelectedDraft.Id == draft.Id) RebuildModelList();
-            RebuildCatalogRows();
+            RebuildCatalogRows(keepScroll: true);
             SetEditorHint(Strings.Get("model.catalog.model_added",
                 string.IsNullOrEmpty(model.Name) ? model.Id : model.Name), false);
         }
