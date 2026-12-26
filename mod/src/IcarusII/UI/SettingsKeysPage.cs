@@ -120,7 +120,7 @@ namespace IcarusII.UI
             SetConflict(row, string.Empty);
         }
 
-        private void CancelCapture()
+        internal void CancelCapture()
         {
             if (IsCapturing)
             {

@@ -347,7 +347,7 @@ namespace IcarusII.UI
             row.RenameInput.Select();
         }
 
-        private void CancelRename()
+        internal void CancelRename()
         {
             if (_renaming is null) return;
             var row = _renaming;
